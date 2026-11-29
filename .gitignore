@@ -1,0 +1,25 @@
+# External inputs and generated training artifacts
+/datasets/
+/clip-vit-base-patch16/
+/prepared/
+/runs/
+/Weights/
+/outputs/
+/tf-logs/
+**/images/
+**/masks/
+__pycache__/
+*.py[cod]
+*.log
+*.pth
+*.pth.tar
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.bundle
+*.tar
+*.tar.gz
+.venv/
+venv/
+.env

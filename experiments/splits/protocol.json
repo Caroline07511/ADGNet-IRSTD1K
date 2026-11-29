@@ -1,0 +1,28 @@
+{
+  "dataset": "IRSTD-1K",
+  "seed": 42,
+  "train_images": 720,
+  "validation_images": 80,
+  "test_images": 201,
+  "source": "Official 800/201 split; 720/80 train/val partition from train_dev_IRSTD-1K.txt and val_dev_IRSTD-1K.txt.",
+  "selection": "Evaluate on 80 validation images every 5 epochs; save both best_mIoU and best_nIoU checkpoints; evaluate once on 201 official test images.",
+  "batch_size": 16,
+  "epochs": 350,
+  "test_freq": 5,
+  "early_stopping_patience": 0,
+  "optimizer": "AdamW",
+  "learning_rate": 0.0005,
+  "weight_decay": 0.0001,
+  "scheduler": {
+    "name": "CosineAnnealingLR",
+    "epochs": 350,
+    "min_lr": 1e-06
+  },
+  "determinism": {
+    "cudnn_deterministic": true,
+    "cudnn_benchmark": false,
+    "use_deterministic_algorithms": true,
+    "cublas_workspace_config": ":4096:8"
+  },
+  "threshold": 0.5
+}
