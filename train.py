@@ -42,6 +42,17 @@ class Trainer(object):
         assert opt.mode == 'train' or opt.mode == 'test'
 
         self.mode = opt.mode
+        self.train_gate_only = opt.train_gate_only
+        clutter_captions = {}
+        if opt.clutter_captions:
+            with open(opt.clutter_captions, encoding='utf-8') as file:
+                clutter_captions = _json.load(file)
+            if not isinstance(clutter_captions, dict) or any(
+                not isinstance(phrases, dict) or any(not isinstance(phrase, str) for phrase in phrases.values())
+                for phrases in clutter_captions.values()
+            ):
+                raise ValueError('Clutter captions must map dataset names to {image_id: phrase} objects.')
+
         seed = opt.seed
         os.environ['PYTHONHASHSEED'] = str(seed)
         random.seed(seed)
@@ -64,8 +75,16 @@ class Trainer(object):
 
         self.trainset = opt.trainset
         if self.mode == 'train':
+            train_phrases = clutter_captions.get(opt.trainset, {}) if opt.background_gate else None
             train_set = DataSetLoader(dataset_dir=opt.dataset_dir, dataset_name=opt.trainset,
-                                      mode='train', img_norm_cfg=opt.img_norm_cfg)
+                                      mode='train', img_norm_cfg=opt.img_norm_cfg,
+                                      clutter_captions=train_phrases)
+            if train_phrases is not None:
+                captioned_files = [name for name in train_set.files if train_phrases.get(name, '').strip()]
+                if not captioned_files:
+                    raise ValueError(f'No clutter captions match the training split of {opt.trainset}.')
+                if self.train_gate_only:
+                    train_set.files = captioned_files
             print(f'Actual training images: {len(train_set)}. Batch size: {opt.batchSize}.', flush=True)
             self.train_loader = DataLoader(dataset=train_set, num_workers=opt.num_workers,
                                            batch_size=opt.batchSize, shuffle=True,
@@ -78,7 +97,8 @@ class Trainer(object):
         for dkey in opt.testset:
             valset = DataSetLoader(dataset_dir=opt.dataset_dir, dataset_name=dkey,
                                    mode='val' if dkey == opt.trainset else 'test',
-                                   img_norm_cfg=opt.img_norm_cfg)
+                                   img_norm_cfg=opt.img_norm_cfg,
+                                   clutter_captions=clutter_captions.get(dkey, {}) if opt.background_gate else None)
             val_generator = torch.Generator()
             val_generator.manual_seed(seed)
             self.val_loaders[dkey] = DataLoader(valset, 1, drop_last=False,
@@ -90,7 +110,7 @@ class Trainer(object):
 
         device = torch.device('cuda')
         self.device = device
-        self.model = Net().to(device)
+        self.model = Net(background_gate=opt.background_gate).to(device)
         self.text_encoder = TextEncoder().to(device)
 
         self.epoch_state = 0
@@ -115,9 +135,12 @@ class Trainer(object):
             if os.path.exists(opt.pretrained):
                 print(f"==> Loading pretrained weights: {opt.pretrained}")
                 ckpt = torch.load(opt.pretrained, map_location='cpu', weights_only=False)
-                self.model.load_state_dict(ckpt['state_dict'])
+                self.model.load_pretrained(ckpt['state_dict'])
             else:
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {opt.pretrained}")
+        if self.train_gate_only:
+            self.model.requires_grad_(False)
+            self.model.model.background_gate.requires_grad_(True)
         self.model = torch.nn.DataParallel(self.model)
 
         if opt.optimizer_settings is None or opt.scheduler_name is None or opt.scheduler_settings is None:
@@ -163,18 +186,32 @@ class Trainer(object):
 
         self.opt = opt
 
-    def predict(self, data, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg):
+    def predict(self, data, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg, *clutter,
+                return_clutter_map=False):
         data = data.to(self.device)
         l_mask_fg = l_mask_fg.squeeze(1).to(self.device)
         l_mask_bg = l_mask_bg.squeeze(1).to(self.device)
         _, text_eot = self.text_encoder(text_ids_bg.to(self.device), l_mask_bg)
         text_sequence, _ = self.text_encoder(text_ids_fg.to(self.device), l_mask_fg)
 
-        return self.model(data, text_sequence, l_mask_fg, text_eot, l_mask_bg)
+        clutter_text = clutter_present = None
+        if clutter:
+            clutter_ids, clutter_mask, present = clutter
+            if present.any():
+                _, clutter_text = self.text_encoder(clutter_ids.to(self.device),
+                                                    clutter_mask.squeeze(1).to(self.device))
+                clutter_present = present.to(self.device)
+        return self.model(data, text_sequence, l_mask_fg, text_eot, l_mask_bg,
+                          clutter_text=clutter_text, clutter_present=clutter_present,
+                          return_clutter_map=return_clutter_map)
 
     def train(self, epoch):
         tic = timeit.default_timer()
-        self.model.train()
+        if self.train_gate_only:
+            self.model.eval()
+            self.model.module.model.background_gate.train()
+        else:
+            self.model.train()
         train_loss = 0
 
         for data, mask, *text in self.train_loader:
@@ -295,14 +332,22 @@ class Trainer(object):
             fn_PD_FA = PD_FA()
 
             output_path = f'./outputs/{self.savename}/pngs'
+            save_clutter_maps = save_output and self.opt.background_gate
 
             if save_output:
                 if not osp.exists(output_path):
                     os.makedirs(output_path)
+            if save_clutter_maps:
+                clutter_output = f'./outputs/{self.savename}/background_maps/{dkey}'
+                os.makedirs(clutter_output, exist_ok=True)
 
             with torch.no_grad():
                 for data, mask, size, filename, *text in self.val_loaders[dkey]:
-                    pred = self.predict(data, *text)
+                    result = self.predict(data, *text, return_clutter_map=save_clutter_maps)
+                    if save_clutter_maps:
+                        pred, clutter_map = result
+                    else:
+                        pred = result
                     pred = pred[:, :, :size[0], :size[1]]
                     mask_crop = mask[:, :, :size[0], :size[1]]
 
@@ -313,6 +358,9 @@ class Trainer(object):
                         for j_ in range(pred.shape[0]):
                             j_pred_bin = (pred[j_].detach().cpu() > self.opt.threshold).float()
                             ToImg(j_pred_bin).save(osp.join(output_path, filename[j_] + '.png'))
+                            if save_clutter_maps and text[-1][j_]:
+                                scores = clutter_map[j_, :, :size[0], :size[1]].cpu()
+                                ToImg(scores).save(osp.join(clutter_output, filename[j_] + '.png'))
 
             eval_pixAcc, eval_mIoU = fn_mIoU.get()
             eval_Pd, eval_Fa = fn_PD_FA.get()
@@ -351,6 +399,9 @@ if __name__ == '__main__':
     parser.add_argument("--resume", default=None, type=str, help="resume checkpoint path")
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
+    parser.add_argument("--background-gate", action='store_true', help="enable the L1 background phrase gate (Fv1)")
+    parser.add_argument("--clutter-captions", help="JSON object mapping dataset names to image IDs and clutter phrases")
+    parser.add_argument("--train-gate-only", action='store_true', help="freeze the original ADGNet parameters")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")
@@ -369,6 +420,15 @@ if __name__ == '__main__':
     parser.add_argument("--mode", type=str, default='train', help="train or test")
     parser.add_argument("--test_freq", type=int, default=5, help="evaluation frequency (epochs)")
     args = parser.parse_args()
+
+    if args.clutter_captions and not args.background_gate:
+        parser.error('--clutter-captions requires --background-gate')
+    if args.background_gate and args.mode == 'train' and not args.clutter_captions:
+        parser.error('Training with --background-gate requires --clutter-captions')
+    if args.train_gate_only and (
+        not args.background_gate or args.mode != 'train' or not (args.pretrained or args.resume)
+    ):
+        parser.error('--train-gate-only requires --background-gate and --pretrained or --resume in train mode')
 
     args.testset = args.testset.split('/')
 
