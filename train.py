@@ -90,7 +90,10 @@ class Trainer(object):
 
         device = torch.device('cuda')
         self.device = device
-        self.model = Net().to(device)
+        self.model = Net(background_gate=False, splgmamba=opt.splgmamba,
+                         mamba_window_size=opt.mamba_window_size, mamba_state_dim=opt.mamba_state_dim,
+                         mamba_backend=opt.mamba_backend).to(device)
+        print(f'Model configuration: {self.model.model_config}', flush=True)
         self.text_encoder = TextEncoder().to(device)
 
         self.epoch_state = 0
@@ -98,6 +101,7 @@ class Trainer(object):
             if os.path.exists(opt.resume):
                 print(f"==> Loading resume checkpoint: {opt.resume}")
                 ckpt = torch.load(opt.resume, map_location='cpu', weights_only=False)
+                self.model.validate_checkpoint_config(ckpt.get('model_config'))
                 self.model.load_state_dict(ckpt['state_dict'])
                 self.epoch_state = ckpt['epoch']
                 if opt.scheduler_settings and 'step' in opt.scheduler_settings:
@@ -115,7 +119,7 @@ class Trainer(object):
             if os.path.exists(opt.pretrained):
                 print(f"==> Loading pretrained weights: {opt.pretrained}")
                 ckpt = torch.load(opt.pretrained, map_location='cpu', weights_only=False)
-                self.model.load_state_dict(ckpt['state_dict'])
+                self.model.load_pretrained(ckpt['state_dict'], ckpt.get('model_config'))
             else:
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {opt.pretrained}")
         self.model = torch.nn.DataParallel(self.model)
@@ -241,6 +245,7 @@ class Trainer(object):
                     save_checkpoint({
                         'epoch': epoch + 1,
                         'state_dict': self.model.module.state_dict(),
+                        'model_config': self.model.module.model_config,
                         'eval_pixAcc': eval_pixAcc,
                         'eval_mIoU': eval_mIoU,
                         'eval_nIoU': eval_nIoU,
@@ -258,6 +263,7 @@ class Trainer(object):
                     save_checkpoint({
                         'epoch': epoch + 1,
                         'state_dict': self.model.module.state_dict(),
+                        'model_config': self.model.module.model_config,
                         'eval_pixAcc': eval_pixAcc,
                         'eval_mIoU': eval_mIoU,
                         'eval_nIoU': eval_nIoU,
@@ -285,6 +291,7 @@ class Trainer(object):
         ToImg = transforms.ToPILImage()
 
         ckpt = torch.load(self.opt.ckpt, map_location='cpu', weights_only=False)
+        self.model.module.validate_checkpoint_config(ckpt.get('model_config'))
         self.model.module.load_state_dict(ckpt['state_dict'])
         self.model.eval()
 
@@ -351,6 +358,11 @@ if __name__ == '__main__':
     parser.add_argument("--resume", default=None, type=str, help="resume checkpoint path")
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
+    parser.add_argument("--splgmamba", action='store_true', help="enable SDR, local/global Mamba and gated cross-scale fusion")
+    parser.add_argument("--mamba-window-size", type=int, default=8, help="shallow non-overlapping window width")
+    parser.add_argument("--mamba-state-dim", type=int, default=8, help="selective state dimension")
+    parser.add_argument("--mamba-backend", choices=('auto', 'torch', 'cuda'), default='auto',
+                        help="auto uses the CUDA selective scan on GPU; torch is for small CPU checks")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")
@@ -369,6 +381,12 @@ if __name__ == '__main__':
     parser.add_argument("--mode", type=str, default='train', help="train or test")
     parser.add_argument("--test_freq", type=int, default=5, help="evaluation frequency (epochs)")
     args = parser.parse_args()
+
+    if args.mamba_window_size < 1 or args.mamba_state_dim < 1:
+        parser.error('Mamba window size and state dimension must be positive')
+    if args.splgmamba and args.mamba_backend in ('auto', 'cuda') and torch.cuda.is_available():
+        from model.SPLGMamba import _cuda_selective_scan
+        _cuda_selective_scan()
 
     args.testset = args.testset.split('/')
 

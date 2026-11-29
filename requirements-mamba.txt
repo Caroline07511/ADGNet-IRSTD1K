@@ -1,0 +1,4 @@
+# Install after the existing CUDA-enabled PyTorch in the Linux training environment:
+# MAMBA_KEEP_CUDA_BUILD=TRUE python -m pip install --no-build-isolation -r requirements-mamba.txt
+-r requirements.txt
+mamba-ssm==2.3.2.post1

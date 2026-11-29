@@ -1,4 +1,4 @@
-"""Run the ADGNet baseline with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run standalone ADGNet + SPLGMamba (without Fv1 gate) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "baseline"
+VARIANT = "splgmamba"
 
 
 def main():
@@ -22,9 +22,13 @@ def main():
     parser.add_argument("--test-freq", type=int, default=5, help="Validation frequency in epochs (default: 5)")
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
+    parser.add_argument("--mamba-window-size", type=int, default=8)
+    parser.add_argument("--mamba-state-dim", type=int, default=8)
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
+    if args.mamba_window_size < 1 or args.mamba_state_dim < 1:
+        parser.error("Mamba window size and state dimension must be positive")
     if args.mode == "test" and args.ckpt is None:
         parser.error("--ckpt is required in test mode")
     if args.mode == "train" and args.ckpt is not None:
@@ -52,6 +56,10 @@ def main():
         "--name", name, "--mode", args.mode, "--trainset", "IRSTD-1K", "--testset", "IRSTD-1K",
         "--dataset_dir", str(dataset_dir), "--batchSize", "16", "--num_workers", "4",
         "--seed", str(args.seed), "--threshold", "0.5",
+        "--splgmamba",
+        "--mamba-window-size", str(args.mamba_window_size),
+        "--mamba-state-dim", str(args.mamba_state_dim),
+        "--mamba-backend", "cuda",
     ]
     if args.mode == "train":
         command += [
