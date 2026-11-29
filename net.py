@@ -4,17 +4,21 @@ from loss import *
 
 class Net(nn.Module):
     def __init__(self, *, background_gate=False, splgmamba=False,
-                 mamba_window_size=8, mamba_state_dim=8, mamba_backend='auto'):
+                 mamba_window_size=8, mamba_state_dim=8, mamba_drop_path=0.1,
+                 mamba_backend='auto'):
         super(Net, self).__init__()
 
         self.cal_loss = SoftIoULoss()
         self.model_config = dict(background_gate=background_gate, splgmamba=splgmamba)
         if splgmamba:
-            self.model_config.update(mamba_window_size=mamba_window_size,
-                                     mamba_state_dim=mamba_state_dim, mamba_backend=mamba_backend)
+            self.model_config.update(splgmamba_version='v2',
+                                     mamba_window_size=mamba_window_size,
+                                     mamba_state_dim=mamba_state_dim,
+                                     mamba_drop_path=mamba_drop_path,
+                                     mamba_backend=mamba_backend)
         self.model = ADGNet(background_gate=background_gate, splgmamba=splgmamba,
                             mamba_window_size=mamba_window_size, mamba_state_dim=mamba_state_dim,
-                            mamba_backend=mamba_backend)
+                            mamba_drop_path=mamba_drop_path, mamba_backend=mamba_backend)
 
     def forward(self, img, text_sequence, l_mask_fg, text_eot, l_mask_bg, *,
                 clutter_text=None, clutter_present=None, return_clutter_map=False):

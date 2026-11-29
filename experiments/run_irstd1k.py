@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "splgmamba"
+VARIANT = "splgmamba_v2"
 
 
 def main():
@@ -24,6 +24,8 @@ def main():
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
     parser.add_argument("--mamba-window-size", type=int, default=8)
     parser.add_argument("--mamba-state-dim", type=int, default=8)
+    parser.add_argument("--mamba-drop-path", type=float, default=0.1)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -59,6 +61,7 @@ def main():
         "--splgmamba",
         "--mamba-window-size", str(args.mamba_window_size),
         "--mamba-state-dim", str(args.mamba_state_dim),
+        "--mamba-drop-path", str(args.mamba_drop_path),
         "--mamba-backend", "cuda",
     ]
     if args.mode == "train":
@@ -66,9 +69,10 @@ def main():
             "--epochs", str(args.epochs),
             "--test_freq", str(args.test_freq),
             "--early_stop_patience", str(args.early_stop_patience),
+            "--grad-clip", str(args.grad_clip),
             "--optimizer_name", "AdamW",
             "--optimizer_settings", json.dumps({"lr": 0.0005, "weight_decay": 0.0001}),
-            "--scheduler_name", "CosineAnnealingLR",
+            "--scheduler_name", "CosineAnnealingLRw10",
             "--scheduler_settings", json.dumps({"epochs": args.epochs, "min_lr": 1e-6}),
         ]
     else:

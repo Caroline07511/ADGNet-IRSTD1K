@@ -92,6 +92,7 @@ class Trainer(object):
         self.device = device
         self.model = Net(background_gate=False, splgmamba=opt.splgmamba,
                          mamba_window_size=opt.mamba_window_size, mamba_state_dim=opt.mamba_state_dim,
+                         mamba_drop_path=opt.mamba_drop_path,
                          mamba_backend=opt.mamba_backend).to(device)
         print(f'Model configuration: {self.model.model_config}', flush=True)
         self.text_encoder = TextEncoder().to(device)
@@ -189,6 +190,8 @@ class Trainer(object):
 
             self.optimizer.zero_grad()
             loss.backward()
+            if self.opt.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.opt.grad_clip)
             self.optimizer.step()
 
         current_lr = self.optimizer.param_groups[0]['lr']
@@ -361,8 +364,10 @@ if __name__ == '__main__':
     parser.add_argument("--splgmamba", action='store_true', help="enable SDR, local/global Mamba and gated cross-scale fusion")
     parser.add_argument("--mamba-window-size", type=int, default=8, help="shallow non-overlapping window width")
     parser.add_argument("--mamba-state-dim", type=int, default=8, help="selective state dimension")
+    parser.add_argument("--mamba-drop-path", type=float, default=0.1, help="stochastic depth rate for Mamba blocks")
     parser.add_argument("--mamba-backend", choices=('auto', 'torch', 'cuda'), default='auto',
                         help="auto uses the CUDA selective scan on GPU; torch is for small CPU checks")
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")

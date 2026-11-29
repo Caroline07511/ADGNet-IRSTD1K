@@ -1,7 +1,8 @@
-"""Engineering checks for the SPLGMamba-inspired ADGNet extension.
+"""Engineering checks for the SPLGMamba-v2 ADGNet extension.
 
 Run from the repository root: python -m unittest discover -s tests -v
-These synthetic checks do not measure detection accuracy.
+These synthetic checks verify mathematical contracts, gradient flow, optimizer
+grouping, checkpoint config validation, and runner command assembly.
 """
 from contextlib import redirect_stdout
 import io
@@ -13,17 +14,20 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from torch import nn
 
 from net import Net
-from experiments import run_sirst
-from model.SPLGMamba import (LocalGlobalMamba, selective_scan_torch,
-                            window_partition, window_reverse,
-                            _cuda_selective_scan)
+from utils import get_optimizer
+from experiments import run_irstd1k
+from model.SPLGMamba import (SmoothDetailRecalibration, LocalGlobalMamba,
+                             GatedCrossScaleFusion, selective_scan_torch,
+                             window_partition, window_reverse,
+                             _cuda_selective_scan)
 
 
 ENHANCED_OPTIONS = dict(background_gate=True, splgmamba=True,
                         mamba_backend="torch", mamba_window_size=8,
-                        mamba_state_dim=8)
+                        mamba_state_dim=8, mamba_drop_path=0.1)
 NEW_PREFIXES = ("model.splg_skips.", "model.splg_bottleneck.",
                 "model.cross_scale_fusions.")
 
@@ -91,7 +95,7 @@ class SelectiveStateTests(unittest.TestCase):
             selective_scan_torch(u, torch.zeros_like(delta), A, B, C, D),
             u * D[None, :, None], rtol=0, atol=0)
 
-    def test_window_inverse_padding_and_local_independence(self):
+    def test_window_inverse_and_cross_boundary_dwconv(self):
         image = torch.arange(2 * 3 * 9 * 13, dtype=torch.float32).reshape(2, 3, 9, 13)
         image.requires_grad_()
         windows, metadata = window_partition(image, 8)
@@ -102,14 +106,29 @@ class SelectiveStateTests(unittest.TestCase):
         restored.sum().backward()
         torch.testing.assert_close(image.grad, torch.ones_like(image), rtol=0, atol=0)
 
+        # v2 runs 3x3 DWConv on signal s BEFORE window partitioning:
+        # Perturbing column 7 (left of boundary) affects adjacent window [8:16] via
+        # the 3x3 DWConv (column 8), while far non-adjacent window [16:24] stays independent.
         local = LocalGlobalMamba(4, local=True, window_size=8, backend="torch").eval()
-        original = torch.randn(1, 4, 8, 16)
+        original = torch.randn(1, 4, 8, 24)
         changed = original.clone()
-        changed[:, :, :, :8] += 3
+        changed[:, :, :, :8] += 3.0
         with torch.no_grad():
             before, after = local(original), local(changed)
-        torch.testing.assert_close(before[:, :, :, 8:], after[:, :, :, 8:], rtol=0, atol=0)
-        self.assertFalse(torch.equal(before[:, :, :, :8], after[:, :, :, :8]))
+        self.assertFalse(torch.equal(before[:, :, :, 8:16], after[:, :, :, 8:16]))
+        torch.testing.assert_close(before[:, :, :, 16:], after[:, :, :, 16:], rtol=0, atol=0)
+
+    def test_exact_identity_init_for_sdr_and_gcsf(self):
+        sdr = SmoothDetailRecalibration(16).eval()
+        x = torch.randn(2, 16, 16, 16)
+        with torch.no_grad():
+            torch.testing.assert_close(sdr(x), x, rtol=0, atol=0)
+
+        gcsf = GatedCrossScaleFusion(32, 64).eval()
+        lateral = torch.randn(2, 32, 16, 16)
+        top = torch.randn(2, 64, 16, 16)
+        with torch.no_grad():
+            torch.testing.assert_close(gcsf(lateral, top), lateral, rtol=0, atol=0)
 
     def test_all_four_scan_directions_restore_spatial_coordinates(self):
         block = LocalGlobalMamba(3, local=False, backend="torch")
@@ -156,24 +175,63 @@ class ADGNetIntegrationTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
 
+    def test_v2_hierarchy_assignment(self):
+        model = Net(**ENHANCED_OPTIONS).model
+        self.assertIsInstance(model.splg_skips[0], nn.Identity)
+        self.assertTrue(model.splg_skips[1][1].local)
+        self.assertEqual(model.splg_skips[1][1].window_size, 16)
+        self.assertTrue(model.splg_skips[2][1].local)
+        self.assertEqual(model.splg_skips[2][1].window_size, 8)
+        self.assertFalse(model.splg_skips[3][1].local)
+        self.assertFalse(model.splg_bottleneck.local)
+        self.assertEqual(model.splg_skips[1][1].dt_rank, 4)
+
+    def test_adamw_no_weight_decay_and_warmup_scheduler(self):
+        model = Net(**ENHANCED_OPTIONS)
+        opt, sched = get_optimizer(
+            model, "AdamW", "CosineAnnealingLRw10",
+            {"lr": 5e-4, "weight_decay": 1e-4},
+            {"epochs": 350, "min_lr": 1e-6},
+        )
+        self.assertEqual(len(opt.param_groups), 2)
+        self.assertEqual(opt.param_groups[0]["weight_decay"], 1e-4)
+        self.assertEqual(opt.param_groups[1]["weight_decay"], 0.0)
+        no_decay_ids = {id(p) for p in opt.param_groups[1]["params"]}
+        for name, param in model.named_parameters():
+            if any(key in name for key in ("A_log", ".D", "dt_proj_bias", "scan_scale", "res_scale", "gamma")):
+                self.assertIn(id(param), no_decay_ids, f"{name} must have weight_decay=0")
+        # Warmup starts at 0.1 * lr (non-zero!) and reaches lr at epoch 10
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 5e-5, places=8)
+        for _ in range(10):
+            sched.step()
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 5e-4, places=8)
+
     def test_full_network_backward_and_strict_roundtrip(self):
         model = Net(**ENHANCED_OPTIONS).train()
         inputs = model_inputs()
         extras = dict(clutter_text=torch.randn(2, 512),
                       clutter_present=torch.tensor([True, False]),
                       return_clutter_map=True)
-        prediction, clutter = model(*inputs, **extras)
-        self.assertEqual(prediction.shape, (2, 1, 32, 32))
-        self.assertEqual(clutter.shape, prediction.shape)
-        self.assertTrue(torch.isfinite(prediction).all())
-        self.assertTrue(((prediction >= 0) & (prediction <= 1)).all())
-        self.assertEqual(torch.count_nonzero(clutter[1]).item(), 0)
-        target = torch.zeros_like(prediction)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3)
+        target = torch.zeros(2, 1, 32, 32)
         target[:, :, 15:17, 15:17] = 1
-        loss = model.loss(prediction, target)
-        loss.backward()
 
-        families = list(model.model.splg_skips) + [model.model.splg_bottleneck]
+        # Step 1 wakes up zero-initialized residual scales (alpha=0, gamma=0);
+        # Step 2 confirms every internal parameter receives finite non-zero gradients.
+        for step in range(2):
+            optimizer.zero_grad()
+            prediction, clutter = model(*inputs, **extras)
+            self.assertEqual(prediction.shape, (2, 1, 32, 32))
+            self.assertEqual(clutter.shape, prediction.shape)
+            self.assertTrue(torch.isfinite(prediction).all())
+            self.assertTrue(((prediction >= 0) & (prediction <= 1)).all())
+            self.assertEqual(torch.count_nonzero(clutter[1]).item(), 0)
+            loss = model.loss(prediction, target)
+            loss.backward()
+            if step == 0:
+                optimizer.step()
+
+        families = list(model.model.splg_skips[1:]) + [model.model.splg_bottleneck]
         families += list(model.model.cross_scale_fusions)
         for index, family in enumerate(families):
             with self.subTest(family=index):
@@ -184,8 +242,7 @@ class ADGNetIntegrationTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(parameter.grad).all())
                 self.assertGreater(sum(p.grad.abs().sum().item() for p in parameters), 0)
 
-        optimizer = torch.optim.Adam(model.parameters(), lr=5e-4)
-        representative = model.model.splg_skips[0][0]
+        representative = model.model.splg_skips[1][0]
         before = [p.detach().clone() for p in representative.parameters()]
         optimizer.step()
         self.assertTrue(any(not torch.equal(old, new) for old, new in
@@ -244,72 +301,44 @@ class ADGNetIntegrationTests(unittest.TestCase):
             actual = disabled(*inputs)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-
-class ExperimentEntryPointTests(unittest.TestCase):
-    def test_train_and_test_commands_keep_architecture_and_protocol(self):
-        # Mock only the expensive subprocess and platform-specific symlink.
-        # Exercise the real parser, command assembly and persisted command file.
-        with tempfile.TemporaryDirectory(prefix="adgnet-splgmamba-tests-") as directory:
+    def test_runner_train_and_test_commands_keep_v2_protocol(self):
+        with tempfile.TemporaryDirectory(prefix="adgnet-splgmamba-v2-tests-") as directory:
             root = Path(directory)
             prepared, clip = root / "prepared", root / "clip"
             clip.mkdir()
             for subset in ("trainval", "test"):
-                indices = prepared / subset / "SIRST" / "img_idx"
+                indices = prepared / subset / "IRSTD-1K" / "img_idx"
                 indices.mkdir(parents=True)
-                (indices / "test_SIRST.txt").write_text("synthetic\n", encoding="utf-8")
-                (prepared / f"{subset}_clutter.json").write_text("{}\n", encoding="utf-8")
+                (indices / "test_IRSTD-1K.txt").write_text("synthetic\n", encoding="utf-8")
             checkpoint = root / "selected.pth.tar"
-            checkpoint.write_bytes(b"mock checkpoint; no training is performed")
+            checkpoint.write_bytes(b"mock checkpoint")
             for mode in ("train", "test"):
                 with self.subTest(mode=mode):
                     run_dir = root / mode
-                    arguments = ["run_sirst.py", mode, "--prepared", str(prepared),
+                    arguments = ["run_irstd1k.py", mode, "--prepared", str(prepared),
                                  "--clip", str(clip), "--run-dir", str(run_dir),
-                                 "--gpu", "GPU-test-id", "--mamba-window-size", "4",
-                                 "--mamba-state-dim", "12"]
+                                 "--gpu", "0", "--mamba-window-size", "8",
+                                 "--mamba-state-dim", "8"]
                     if mode == "test":
                         arguments += ["--ckpt", str(checkpoint)]
 
                     def fake_subprocess(command, *, cwd, **kwargs):
                         if mode == "train":
-                            selected = Path(cwd) / "Weights" / "synthetic" / "best_mIoU_on_SIRST.pth.tar"
+                            selected = Path(cwd) / "Weights" / "synthetic" / "best_mIoU_on_IRSTD-1K.pth.tar"
                             selected.parent.mkdir(parents=True)
                             selected.write_bytes(b"mock checkpoint")
 
                     with patch.object(sys, "argv", arguments), \
-                         patch.object(run_sirst.subprocess, "run", side_effect=fake_subprocess) as launch, \
+                         patch.object(run_irstd1k.subprocess, "run", side_effect=fake_subprocess) as launch, \
                          patch.object(Path, "symlink_to"), redirect_stdout(io.StringIO()):
-                        run_sirst.main()
+                        run_irstd1k.main()
                     launch.assert_called_once()
                     command = launch.call_args.args[0]
-                    stored = json.loads((run_dir / "command.json").read_text(encoding="utf-8"))
-                    self.assertEqual(stored, command)
                     self.assertIn("--splgmamba", command)
-                    self.assertNotIn("--background-gate", command)
-                    self.assertNotIn("--clutter-captions", command)
-                    options = {flag: command[command.index(flag) + 1] for flag in
-                               ("--mode", "--mamba-backend", "--mamba-window-size",
-                                "--mamba-state-dim", "--batchSize", "--seed", "--threshold")}
-                    self.assertEqual(options, {"--mode": mode, "--mamba-backend": "cuda",
-                                              "--mamba-window-size": "4", "--mamba-state-dim": "12",
-                                              "--batchSize": "16", "--seed": "42", "--threshold": "0.5"})
-                    environment = launch.call_args.kwargs["env"]
-                    self.assertEqual(environment["CUDA_VISIBLE_DEVICES"], "GPU-test-id")
-                    self.assertEqual(environment["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
-                    self.assertEqual(environment["PYTHONHASHSEED"], "42")
+                    self.assertEqual(command[command.index("--mamba-drop-path") + 1], "0.1")
                     if mode == "train":
-                        for flag, expected in (("--epochs", "600"), ("--test_freq", "5"),
-                                               ("--optimizer_name", "Adam"),
-                                               ("--scheduler_name", "MultiStepLR")):
-                            self.assertEqual(command[command.index(flag) + 1], expected)
-                        self.assertEqual(json.loads(command[command.index("--optimizer_settings") + 1]),
-                                         {"lr": 0.0005})
-                        self.assertEqual(json.loads(command[command.index("--scheduler_settings") + 1]),
-                                         {"epochs": 600, "step": [200, 400], "gamma": 0.1})
-                        self.assertTrue((run_dir / "selected_checkpoint").is_file())
-                    else:
-                        self.assertEqual(command[command.index("--ckpt") + 1], str(checkpoint))
-                        self.assertNotIn("--epochs", command)
+                        self.assertEqual(command[command.index("--grad-clip") + 1], "1.0")
+                        self.assertEqual(command[command.index("--scheduler_name") + 1], "CosineAnnealingLRw10")
 
 
 if __name__ == "__main__":

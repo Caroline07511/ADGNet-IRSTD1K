@@ -83,7 +83,8 @@ class Res_CBAM_block(nn.Module):
 class ADGNet(nn.Module):
     def __init__(self, num_classes=1, input_channels=1, block=Res_CBAM_block, # Res_CBAM_block, 
                  num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256], *, background_gate=False,
-                 splgmamba=False, mamba_window_size=8, mamba_state_dim=8, mamba_backend='auto'):
+                 splgmamba=False, mamba_window_size=8, mamba_state_dim=8,
+                 mamba_drop_path=0.1, mamba_backend='auto'):
         super(ADGNet, self).__init__()
         self.relu = nn.ReLU(inplace = True)
 
@@ -150,19 +151,42 @@ class ADGNet(nn.Module):
 
         self.background_gate = BackgroundSpatialGate(dim[0]) if background_gate else None
         # Refine the skip path only: the original encoder still feeds its next stage.
+        # Scale-aligned v2 hierarchy:
+        # - Level 0 (x0_0, H, C=16): direct skip (Identity) to preserve 1-3px IR targets
+        # - Level 1 (x1_0, H/2, C=32): SDR' -> Local Mamba' (w = 2 * mamba_window_size, default 16)
+        # - Level 2 (x2_0, H/4, C=64): SDR' -> Local Mamba' (w = mamba_window_size, default 8)
+        # - Level 3 (x3_0, H/8, C=128): SDR' -> Global Mamba'
+        # - Bottleneck (x4_0, H/16, C=256): Global Mamba' (no SDR')
         self.splgmamba = splgmamba
         if splgmamba:
             self.splg_skips = nn.ModuleList([
+                nn.Identity(),
                 nn.Sequential(
-                    SmoothDetailRecalibration(channels),
-                    LocalGlobalMamba(channels, local=(level < 2),
-                                     window_size=mamba_window_size, d_state=mamba_state_dim,
-                                     backend=mamba_backend))
-                for level, channels in enumerate(dim[:4])
+                    SmoothDetailRecalibration(dim[1]),
+                    LocalGlobalMamba(dim[1], local=True,
+                                     window_size=2 * mamba_window_size,
+                                     d_state=mamba_state_dim,
+                                     drop_path=mamba_drop_path,
+                                     backend=mamba_backend)),
+                nn.Sequential(
+                    SmoothDetailRecalibration(dim[2]),
+                    LocalGlobalMamba(dim[2], local=True,
+                                     window_size=mamba_window_size,
+                                     d_state=mamba_state_dim,
+                                     drop_path=mamba_drop_path,
+                                     backend=mamba_backend)),
+                nn.Sequential(
+                    SmoothDetailRecalibration(dim[3]),
+                    LocalGlobalMamba(dim[3], local=False,
+                                     window_size=mamba_window_size,
+                                     d_state=mamba_state_dim,
+                                     drop_path=mamba_drop_path,
+                                     backend=mamba_backend)),
             ])
             self.splg_bottleneck = LocalGlobalMamba(
                 dim[4], local=False, window_size=mamba_window_size,
-                d_state=mamba_state_dim, backend=mamba_backend)
+                d_state=mamba_state_dim, drop_path=mamba_drop_path,
+                backend=mamba_backend)
             self.cross_scale_fusions = nn.ModuleList([
                 GatedCrossScaleFusion(dim[level], dim[level + 1])
                 for level in (3, 2, 1, 0)
@@ -226,9 +250,14 @@ class ADGNet(nn.Module):
         return output
 
     def _decode(self, decoder, lateral, top, level):
-        top = self.up(top)
         if self.splgmamba:
+            # Single bilinear upsample feeds both GCSF' (internally projected) and
+            # external Concat[L', T] (unprojected T) to avoid nearest+bilinear duplication.
+            top = F.interpolate(top, size=lateral.shape[-2:], mode='bilinear',
+                                align_corners=False)
             lateral = self.cross_scale_fusions[level](lateral, top)
-        # Preserve the gate branch's decoder widths and multi-scale aggregation.
+        else:
+            top = self.up(top)
+        # Preserve the decoder widths and 5-way multi-scale aggregation.
         return decoder(torch.cat([lateral, top], dim=1))
 
