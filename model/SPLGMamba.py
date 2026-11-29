@@ -66,8 +66,10 @@ class DualPoolChannelAttention(nn.Module):
         )
 
     def forward(self, x):
-        avg_out = self.mlp(F.adaptive_avg_pool2d(x, 1))
-        max_out = self.mlp(F.adaptive_max_pool2d(x, 1))
+        # Use mean/max reductions instead of adaptive_max_pool2d for strict
+        # CUDA compatibility with torch.use_deterministic_algorithms(True).
+        avg_out = self.mlp(x.mean(dim=(-2, -1), keepdim=True))
+        max_out = self.mlp(x.flatten(2).max(dim=2, keepdim=True)[0].unsqueeze(-1))
         return torch.sigmoid(avg_out + max_out)
 
 
