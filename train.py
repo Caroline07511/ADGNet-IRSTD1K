@@ -110,7 +110,7 @@ class Trainer(object):
 
         device = torch.device('cuda')
         self.device = device
-        self.model = Net(background_gate=opt.background_gate).to(device)
+        self.model = Net(background_gate=opt.background_gate, gate_levels=opt.gate_levels).to(device)
         self.text_encoder = TextEncoder().to(device)
 
         self.epoch_state = 0
@@ -140,7 +140,7 @@ class Trainer(object):
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {opt.pretrained}")
         if self.train_gate_only:
             self.model.requires_grad_(False)
-            self.model.model.background_gate.requires_grad_(True)
+            self.model.model.background_gates.requires_grad_(True)
         self.model = torch.nn.DataParallel(self.model)
 
         if opt.optimizer_settings is None or opt.scheduler_name is None or opt.scheduler_settings is None:
@@ -209,7 +209,7 @@ class Trainer(object):
         tic = timeit.default_timer()
         if self.train_gate_only:
             self.model.eval()
-            self.model.module.model.background_gate.train()
+            self.model.module.model.background_gates.train()
         else:
             self.model.train()
         train_loss = 0
@@ -399,7 +399,9 @@ if __name__ == '__main__':
     parser.add_argument("--resume", default=None, type=str, help="resume checkpoint path")
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
-    parser.add_argument("--background-gate", action='store_true', help="enable the L1 background phrase gate (Fv1)")
+    parser.add_argument("--background-gate", action='store_true', help="enable background phrase spatial gate(s)")
+    parser.add_argument("--gate-levels", default="1", type=str,
+                        help="comma-separated skip levels to gate (subset of 1,2,3,4; e.g. 2 or 1,2,3)")
     parser.add_argument("--clutter-captions", help="JSON object mapping dataset names to image IDs and clutter phrases")
     parser.add_argument("--train-gate-only", action='store_true', help="freeze the original ADGNet parameters")
 
@@ -429,6 +431,14 @@ if __name__ == '__main__':
         not args.background_gate or args.mode != 'train' or not (args.pretrained or args.resume)
     ):
         parser.error('--train-gate-only requires --background-gate and --pretrained or --resume in train mode')
+
+    try:
+        parsed_levels = tuple(sorted(set(int(x.strip()) for x in args.gate_levels.split(',') if x.strip())))
+    except ValueError:
+        parser.error(f'--gate-levels must be comma-separated integers in 1..4, got: {args.gate_levels}')
+    if not parsed_levels or any(lvl not in (1, 2, 3, 4) for lvl in parsed_levels):
+        parser.error(f'--gate-levels must be a non-empty subset of 1,2,3,4, got: {args.gate_levels}')
+    args.gate_levels = parsed_levels
 
     args.testset = args.testset.split('/')
 
