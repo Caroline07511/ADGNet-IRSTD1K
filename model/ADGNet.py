@@ -81,7 +81,7 @@ class Res_CBAM_block(nn.Module):
 
 class ADGNet(nn.Module):
     def __init__(self, num_classes=1, input_channels=1, block=Res_CBAM_block, # Res_CBAM_block, 
-                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256], *, background_gate=False):
+                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256], *, background_gate=False, gate_levels=(1,)):
         super(ADGNet, self).__init__()
         self.relu = nn.ReLU(inplace = True)
 
@@ -146,7 +146,18 @@ class ADGNet(nn.Module):
                         dropout_local=0.0
         )
 
-        self.background_gate = BackgroundSpatialGate(dim[0]) if background_gate else None
+        if background_gate:
+            levels = tuple(sorted(set(int(lvl) for lvl in gate_levels)))
+            if not levels or any(lvl not in (1, 2, 3, 4) for lvl in levels):
+                raise ValueError(f"gate_levels must be a non-empty subset of (1, 2, 3, 4), got {gate_levels}")
+            self.gate_levels = levels
+            self.background_gates = nn.ModuleDict({
+                str(lvl): BackgroundSpatialGate(dim[lvl - 1])
+                for lvl in self.gate_levels
+            })
+        else:
+            self.gate_levels = ()
+            self.background_gates = None
 
     def _make_layer(self, block, input_channels,  output_channels, num_blocks=1):
         layers = []
@@ -165,13 +176,24 @@ class ADGNet(nn.Module):
 
         # Fuse local/global text features into visual skip connections
         x0_0_skip = self.dualFusion0(x0_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
-        clutter_map = None
-        if self.background_gate is not None and clutter_text is not None:
-            x0_0_skip, clutter_map = self.background_gate(x0_0_skip, clutter_text, clutter_present)
-
         x1_0_skip = self.dualFusion1(x1_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
         x2_0_skip = self.dualFusion2(x2_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
         x3_0_skip = self.dualFusion3(x3_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+
+        clutter_maps = []
+        if self.background_gates is not None and clutter_text is not None:
+            if '1' in self.background_gates:
+                x0_0_skip, cmap = self.background_gates['1'](x0_0_skip, clutter_text, clutter_present)
+                clutter_maps.append(cmap)
+            if '2' in self.background_gates:
+                x1_0_skip, cmap = self.background_gates['2'](x1_0_skip, clutter_text, clutter_present)
+                clutter_maps.append(cmap)
+            if '3' in self.background_gates:
+                x2_0_skip, cmap = self.background_gates['3'](x2_0_skip, clutter_text, clutter_present)
+                clutter_maps.append(cmap)
+            if '4' in self.background_gates:
+                x3_0_skip, cmap = self.background_gates['4'](x3_0_skip, clutter_text, clutter_present)
+                clutter_maps.append(cmap)
 
 
         x4_0 = self.conv4_0(self.pool(x3_0))
@@ -194,8 +216,16 @@ class ADGNet(nn.Module):
 
         output = self.final(xf).sigmoid()
         if return_clutter_map:
-            if clutter_map is None:
+            if not clutter_maps:
                 clutter_map = torch.zeros_like(output[:, :1])
+            else:
+                target_hw = output.shape[-2:]
+                aligned = [
+                    cm if cm.shape[-2:] == target_hw
+                    else F.interpolate(cm, size=target_hw, mode='bilinear', align_corners=False)
+                    for cm in clutter_maps
+                ]
+                clutter_map = torch.stack(aligned, dim=0).mean(dim=0)
             return output, clutter_map
         return output
 
