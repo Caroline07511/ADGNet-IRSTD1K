@@ -3,11 +3,11 @@ from model.ADGNet import ADGNet
 from loss import *
 
 class Net(nn.Module):
-    def __init__(self, *, background_gate=False):
+    def __init__(self, *, background_gate=False, gate_levels=(1,)):
         super(Net, self).__init__()
 
         self.cal_loss = SoftIoULoss()
-        self.model = ADGNet(background_gate=background_gate)
+        self.model = ADGNet(background_gate=background_gate, gate_levels=gate_levels)
 
     def forward(self, img, text_sequence, l_mask_fg, text_eot, l_mask_bg, *,
                 clutter_text=None, clutter_present=None, return_clutter_map=False):
@@ -16,11 +16,16 @@ class Net(nn.Module):
                           return_clutter_map=return_clutter_map)
 
     def load_pretrained(self, state_dict):
-        gate = self.model.background_gate
-        prefix = 'model.background_gate.'
-        if gate is not None and not any(name.startswith(prefix) for name in state_dict):
-            new_weights = {prefix + name: value for name, value in gate.state_dict().items()}
-            state_dict = {**state_dict, **new_weights}
+        gates = self.model.background_gates
+        prefix = 'model.background_gates.'
+        if gates is not None:
+            missing_weights = {
+                prefix + name: value
+                for name, value in gates.state_dict().items()
+                if (prefix + name) not in state_dict
+            }
+            if missing_weights:
+                state_dict = {**state_dict, **missing_weights}
         self.load_state_dict(state_dict, strict=True)
 
     def loss(self, pred, gt_mask, epoch=None):
