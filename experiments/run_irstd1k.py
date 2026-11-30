@@ -1,4 +1,4 @@
-"""Run ADGNet + Fv1 background spatial gate with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Fv3 background spatial gate with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "gate"
+VARIANT = "gate_fv3"
+GATE_LEVELS = "3"
 
 
 def main():
@@ -44,7 +45,7 @@ def main():
         parser.error(f"Missing prepared dataset: {dataset_dir}")
     captions = prepared / ("trainval_clutter.json" if args.mode == "train" else "test_clutter.json")
     if not captions.is_file():
-        parser.error(f"Missing Fv1 gate captions: {captions} (run prepare_irstd1k.py from the gate branch)")
+        parser.error(f"Missing Fv3 gate captions: {captions} (run prepare_irstd1k.py from the gate branch)")
 
     run_dir.mkdir(parents=True)
     (run_dir / "clip-vit-base-patch16").symlink_to(clip, target_is_directory=True)
@@ -55,7 +56,7 @@ def main():
         "--name", name, "--mode", args.mode, "--trainset", "IRSTD-1K", "--testset", "IRSTD-1K",
         "--dataset_dir", str(dataset_dir), "--batchSize", "16", "--num_workers", "4",
         "--seed", str(args.seed), "--threshold", "0.5",
-        "--background-gate", "--clutter-captions", str(captions),
+        "--background-gate", "--gate-levels", GATE_LEVELS, "--clutter-captions", str(captions),
     ]
     if args.mode == "train":
         command += [
