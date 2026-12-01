@@ -62,10 +62,26 @@ def get_optimizer(net, optimizer_name, scheduler_name, optimizer_settings, sched
             weight_decay=optimizer_settings.get('weight_decay', 0.0),
         )
     elif optimizer_name == 'AdamW':
+        wd = optimizer_settings.get('weight_decay', 1e-4)
+        decay_params, no_decay_params = [], []
+        for name, param in net.named_parameters():
+            if not param.requires_grad:
+                continue
+            if (getattr(param, '_no_weight_decay', False)
+                    or param.ndim <= 1
+                    or name.endswith('.bias')
+                    or '.norm.' in name
+                    or '.out_norm.' in name):
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+        param_groups = [
+            {'params': decay_params, 'weight_decay': wd},
+            {'params': no_decay_params, 'weight_decay': 0.0},
+        ]
         optimizer = torch.optim.AdamW(
-            net.parameters(),
+            param_groups,
             lr=optimizer_settings['lr'],
-            weight_decay=optimizer_settings.get('weight_decay', 1e-4),
         )
     elif optimizer_name == 'Adagrad':
         optimizer = torch.optim.Adagrad(net.parameters(), lr=optimizer_settings['lr'])
@@ -89,11 +105,19 @@ def get_optimizer(net, optimizer_name, scheduler_name, optimizer_settings, sched
             optimizer, T_max=scheduler_settings['epochs'], eta_min=eta_min
         )
     elif scheduler_name == 'CosineAnnealingLRw10':
-        warmup_epochs = 10
-        scheduler_cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=scheduler_settings['epochs'] - warmup_epochs,
-                                                                      eta_min=scheduler_settings['eta_min'])
-        scheduler = GradualWarmupScheduler(optimizer, multiplier=1, total_epoch=warmup_epochs,
-                                           after_scheduler=scheduler_cosine)
+        warmup_epochs = min(10, max(1, scheduler_settings['epochs'] - 1))
+        eta_min = scheduler_settings.get('min_lr', scheduler_settings.get('eta_min', 1e-6))
+        scheduler_warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+        )
+        scheduler_cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, scheduler_settings['epochs'] - warmup_epochs),
+            eta_min=eta_min
+        )
+        scheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[scheduler_warmup, scheduler_cosine],
+            milestones=[warmup_epochs]
+        )
     elif scheduler_name == 'CosineAnnealingLRw50':
         warmup_epochs = 50
         scheduler_cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=scheduler_settings['epochs'] - warmup_epochs,

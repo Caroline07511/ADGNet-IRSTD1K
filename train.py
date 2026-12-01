@@ -185,6 +185,8 @@ class Trainer(object):
 
             self.optimizer.zero_grad()
             loss.backward()
+            if self.opt.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.opt.grad_clip)
             self.optimizer.step()
 
         current_lr = self.optimizer.param_groups[0]['lr']
@@ -351,6 +353,8 @@ if __name__ == '__main__':
     parser.add_argument("--resume", default=None, type=str, help="resume checkpoint path")
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
+
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")
