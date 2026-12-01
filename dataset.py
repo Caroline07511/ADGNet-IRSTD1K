@@ -11,14 +11,21 @@ from transformers import CLIPTokenizer
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
 
+TRANSPOSED_STREAK_PHRASES = {
+    'a thin horizontal bright streak': 'a thin vertical bright streak',
+    'a thin vertical bright streak': 'a thin horizontal bright streak',
+    'a thin diagonal bright streak': 'a thin diagonal bright streak',
+}
+
 class DataSetLoader(Dataset):
-    def __init__(self, dataset_dir, dataset_name, mode, img_norm_cfg=None):
+    def __init__(self, dataset_dir, dataset_name, mode, img_norm_cfg=None, *, clutter_captions=None):
         super().__init__()
         self.dataset_name = dataset_name
         dataset_dir = osp.join(dataset_dir, dataset_name)
         self.dataset_dir = dataset_dir
 
         self.mode = mode
+        self.clutter_captions = clutter_captions
 
         self.files = []
         if mode == 'train':
@@ -86,6 +93,7 @@ class DataSetLoader(Dataset):
         # ==========================================
         text_fg = self.captions_fg[file_name]
         text_bg = self.captions_bg[file_name]
+        clutter_phrase = '' if self.clutter_captions is None else self.clutter_captions.get(file_name, '').strip()
 
         img = Normalized(np.array(img, dtype=np.float32), self.img_norm_cfg)
         
@@ -95,7 +103,11 @@ class DataSetLoader(Dataset):
             
         if self.mode == 'train':
             img_patch, mask_patch = img, mask
-            img_patch, mask_patch = self.tranform(img_patch, mask_patch)
+            if clutter_phrase in TRANSPOSED_STREAK_PHRASES:
+                img_patch, mask_patch, clutter_phrase = self.tranform(
+                    img_patch, mask_patch, clutter_phrase=clutter_phrase)
+            elif not clutter_phrase:
+                img_patch, mask_patch = self.tranform(img_patch, mask_patch)
 
             img_patch = img_patch[np.newaxis, :]
             mask_patch = mask_patch[np.newaxis, :]
@@ -111,7 +123,7 @@ class DataSetLoader(Dataset):
             text_ids_bg = inputs_bg.input_ids      
             l_mask_bg = inputs_bg.attention_mask
 
-            return img_patch, mask_patch, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg
+            sample = (img_patch, mask_patch, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg)
         else:
             h, w = img.shape
             img = PadImg(img)
@@ -130,14 +142,20 @@ class DataSetLoader(Dataset):
             text_ids_bg = inputs_bg.input_ids   
             l_mask_bg = inputs_bg.attention_mask
             
-            return img, mask, [h, w], file_name, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg
+            sample = (img, mask, [h, w], file_name, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg)
+
+        if self.clutter_captions is None:
+            return sample
+        inputs_clutter = self.tokenizer(clutter_phrase, padding='max_length', max_length=20,
+                                        truncation=True, return_tensors='pt')
+        return (*sample, inputs_clutter.input_ids, inputs_clutter.attention_mask, bool(clutter_phrase))
     
     def __len__(self):
         return len(self.files)
 
 
 class augumentation(object):
-    def __call__(self, input, target):
+    def __call__(self, input, target, *, clutter_phrase=None):
         if random.random()<0.5:
             input = input[::-1, :]
             target = target[::-1, :]
@@ -149,5 +167,9 @@ class augumentation(object):
         if random.random()<0.5:
             input = input.transpose(1, 0)
             target = target.transpose(1, 0)
+            if clutter_phrase is not None:
+                clutter_phrase = TRANSPOSED_STREAK_PHRASES[clutter_phrase]
             
+        if clutter_phrase is not None:
+            return input, target, clutter_phrase
         return input, target
