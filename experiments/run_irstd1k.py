@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--test-freq", type=int, default=5, help="Validation frequency in epochs (default: 5)")
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -63,9 +64,10 @@ def main():
             "--epochs", str(args.epochs),
             "--test_freq", str(args.test_freq),
             "--early_stop_patience", str(args.early_stop_patience),
+            "--grad-clip", str(args.grad_clip),
             "--optimizer_name", "AdamW",
             "--optimizer_settings", json.dumps({"lr": 0.0005, "weight_decay": 0.0001}),
-            "--scheduler_name", "CosineAnnealingLR",
+            "--scheduler_name", "CosineAnnealingLRw10",
             "--scheduler_settings", json.dumps({"epochs": args.epochs, "min_lr": 1e-6}),
         ]
     else:

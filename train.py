@@ -222,6 +222,8 @@ class Trainer(object):
 
             self.optimizer.zero_grad()
             loss.backward()
+            if self.opt.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.opt.grad_clip)
             self.optimizer.step()
 
         current_lr = self.optimizer.param_groups[0]['lr']
@@ -404,6 +406,8 @@ if __name__ == '__main__':
                         help="comma-separated skip levels to gate (subset of 1,2,3,4; e.g. 2 or 1,2,3)")
     parser.add_argument("--clutter-captions", help="JSON object mapping dataset names to image IDs and clutter phrases")
     parser.add_argument("--train-gate-only", action='store_true', help="freeze the original ADGNet parameters")
+
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")
