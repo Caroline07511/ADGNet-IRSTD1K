@@ -1,4 +1,4 @@
-"""Run ADGNet + Fv1+Fv2 background spatial gate + SPLGMamba-v2 on the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Fv1+Fv2 background spatial gate + SPLGMamba-v2 + Scheme B on the fixed IRSTD-1K Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,8 +7,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "gate_fv12_splgmamba_v2"
+VARIANT = "gate_fv12_splgmamba_v2_scheme_b"
 GATE_LEVELS = "1,2"
+DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
 def main():
@@ -27,6 +28,8 @@ def main():
     parser.add_argument("--mamba-state-dim", type=int, default=8)
     parser.add_argument("--mamba-drop-path", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
+                        help=f"DBP word token scope for Scheme B orthogonal pooling (default: {DEFAULT_BG_TOKEN_SCOPE})")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -68,6 +71,8 @@ def main():
         "--mamba-state-dim", str(args.mamba_state_dim),
         "--mamba-drop-path", str(args.mamba_drop_path),
         "--mamba-backend", "cuda",
+        "--semantic-orth",
+        "--bg-token-scope", str(args.bg_token_scope),
     ]
     if args.mode == "train":
         command += [

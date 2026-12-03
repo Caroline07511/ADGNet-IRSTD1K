@@ -1,27 +1,28 @@
-# ADGNet-IRSTD1K (`gate-fv12-splgmamba-v2` 分支 — Fv1+Fv2 门控 + Scale-Aligned SPLGMamba-v2)
+# ADGNet-IRSTD1K (`gate-fv12-splgmamba-v2-scheme-b` 分支 — Fv1+Fv2 门控 + SPLGMamba-v2 + 方案 B 前置正交解耦)
 
-本分支基于 `main`（IRSTD-1K 720/80/201 Phase-1 baseline），同时集成了两项核心模块：
+本分支基于 `gate-fv12-splgmamba-v2`（IRSTD-1K 720/80/201 Phase-1 对齐协议），集成全部三项正交互补模块：
 
-1. **Fv1+Fv2 双尺度背景空间门控（`BackgroundSpatialGate` on levels `[1, 2]`）**：
-   - 在 `dualFusion0`（Fv1, `H×W`, `C=16`）和 `dualFusion1`（Fv2, `H/2×W/2`, `C=32`）之后分别应用基于干扰背景短语的 `BackgroundSpatialGate`，抑制浅层高频背景杂波。
-2. **Scale-Aligned SPLGMamba-v2**：
-   - `x0_0`（`256×256`, `C=16`）：直连 `conv0_0 → DualStreamFusion 0 → Gate[1]`，保护 1~3px 红外小目标；
-   - `x1_0`（`128×128`, `C=32`）：`SDR' → Local Mamba' (w=16) → DualStreamFusion 1 → Gate[2]`；
-   - `x2_0`（`64×64`, `C=64`）：`SDR' → Local Mamba' (w=8) → DualStreamFusion 2`；
-   - `x3_0`（`32×32`, `C=128`）：`SDR' → Global Mamba' → DualStreamFusion 3`；
-   - `x4_0`（`16×16`, `C=256`）：`conv4_0 → Global Mamba'`；
-   - 解码器全 4 级集成零初始化 `GCSF'`（`GatedCrossScaleFusion`）；
-   - 优化稳定性：`AdamW` 对 SSM/Norm/bias 设置 `weight_decay=0.0`，配合 `grad_clip=1.0` 和 10-epoch 线性 Warmup（`CosineAnnealingLRw10`）。
+1. **Scale-Aligned SPLGMamba-v2（跳连前置精炼 + Bottleneck + 解码器 GCSF'）**：
+   - Lv1 (`256²`, `C=16`) 直连保护 1~3px 极弱小目标；Lv2–Lv4 接入 `SDR' → Local/Global Mamba'`；Bottleneck 接入 `Global Mamba'`；解码器全 4 级接入零初始化 `GCSF'`。
+2. **方案 B 前置双文本语义正交解耦（`SemanticOrthogonalDecoupler`，仅 +516 参数）**：
+   - 在全部 4 级 `DualStreamFusion`（ADBI + AFA）入口前统一激活并正交纯化原版闲置的 $F_{\text{bg}}^{\text{word}}$ 与 $F_{\text{tar}}^{\text{eos}}$（零额外 CLIP 前向），精确恒等初始化（Step-0 与 `gate-fv12-splgmamba-v2` 逐比特一致）。
+3. **Fv1+Fv2 双尺度背景空间门控（`BackgroundSpatialGate` on levels `[1, 2]`）**：
+   - 在 `dualFusion0` 与 `dualFusion1` 输出后、解码器 `GCSF'` 之前执行浅层空间硬杂波门控。
 
-## 准备固定划分与背景短语
+## 训练与测试（直接复用 `gate` 的 prepared 目录）
 
 ```bash
-python experiments/prepare_irstd1k.py --source /home/yyt/MM26-ADGNet/datasets/IRSTD-1K --out /path/to/prepared-irstd1k
+python experiments/run_irstd1k.py train \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201-gate \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-gate-fv12-splgmamba-v2-scheme-b-s42 \
+  --gpu 1 --seed 42
 ```
 
-## 训练与测试
-
 ```bash
-python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-gate-fv12-splgmamba-v2-train --gpu 0 --seed 42
-python experiments/run_irstd1k.py test --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-gate-fv12-splgmamba-v2-test --gpu 0 --ckpt /path/to/best_mIoU_on_IRSTD-1K.pth.tar
+python experiments/run_irstd1k.py test \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201-gate \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-gate-fv12-splgmamba-v2-scheme-b-s42-test \
+  --gpu 1 --ckpt /path/to/best_mIoU_on_IRSTD-1K.pth.tar
 ```

@@ -6,10 +6,11 @@ from torch.utils.data import DataLoader
 from net import Net
 from dataset import *
 from metrics import *
+from model.SemanticOrthogonalDecoupler import build_bg_token_mask
 import numpy as np
 import os
 import json as _json
-from transformers import CLIPTextModel
+from transformers import CLIPTextModel, CLIPTokenizer
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
 os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
@@ -114,9 +115,23 @@ class Trainer(object):
                          splgmamba=opt.splgmamba,
                          mamba_window_size=opt.mamba_window_size, mamba_state_dim=opt.mamba_state_dim,
                          mamba_drop_path=opt.mamba_drop_path,
-                         mamba_backend=opt.mamba_backend).to(device)
+                         mamba_backend=opt.mamba_backend,
+                         semantic_orth=opt.semantic_orth).to(device)
         print(f'Model configuration: {self.model.model_config}', flush=True)
         self.text_encoder = TextEncoder().to(device)
+
+        # Resolve CLIP special/template token IDs once for deterministic DBP word masking
+        tokenizer = CLIPTokenizer.from_pretrained('./clip-vit-base-patch16')
+        self.bos_token_id = tokenizer.bos_token_id
+        self.eos_token_id = tokenizer.eos_token_id
+        with_ids = tokenizer.encode('with', add_special_tokens=False)
+        self.with_token_id = with_ids[0] if with_ids else 593
+        boilerplate_ids = []
+        for word in ('an', 'infrared', 'image', 'with'):
+            ids = tokenizer.encode(word, add_special_tokens=False)
+            if len(ids) == 1:
+                boilerplate_ids.append(ids[0])
+        self.boilerplate_token_ids = tuple(boilerplate_ids)
 
         self.epoch_state = 0
         if opt.resume:
@@ -146,7 +161,10 @@ class Trainer(object):
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {opt.pretrained}")
         if self.train_gate_only:
             self.model.requires_grad_(False)
-            self.model.model.background_gates.requires_grad_(True)
+            if self.model.model.background_gates is not None:
+                self.model.model.background_gates.requires_grad_(True)
+            if self.model.model.semantic_decoupler is not None:
+                self.model.model.semantic_decoupler.requires_grad_(True)
         self.model = torch.nn.DataParallel(self.model)
 
         if opt.optimizer_settings is None or opt.scheduler_name is None or opt.scheduler_settings is None:
@@ -195,18 +213,50 @@ class Trainer(object):
     def predict(self, data, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg, *clutter,
                 return_clutter_map=False):
         data = data.to(self.device)
-        l_mask_fg = l_mask_fg.squeeze(1).to(self.device)
-        l_mask_bg = l_mask_bg.squeeze(1).to(self.device)
-        _, text_eot = self.text_encoder(text_ids_bg.to(self.device), l_mask_bg)
-        text_sequence, _ = self.text_encoder(text_ids_fg.to(self.device), l_mask_fg)
+        if text_ids_fg.dim() == 3:
+            text_ids_fg = text_ids_fg.squeeze(1)
+        if text_ids_bg.dim() == 3:
+            text_ids_bg = text_ids_bg.squeeze(1)
+        if l_mask_fg.dim() == 3:
+            l_mask_fg = l_mask_fg.squeeze(1)
+        if l_mask_bg.dim() == 3:
+            l_mask_bg = l_mask_bg.squeeze(1)
+        text_ids_fg = text_ids_fg.to(self.device)
+        text_ids_bg = text_ids_bg.to(self.device)
+        l_mask_fg = l_mask_fg.to(self.device)
+        l_mask_bg = l_mask_bg.to(self.device)
+
+        bg_sequence, text_eot = self.text_encoder(text_ids_bg, l_mask_bg)
+        text_sequence, fg_eot = self.text_encoder(text_ids_fg, l_mask_fg)
 
         clutter_text = clutter_present = None
         if clutter:
             clutter_ids, clutter_mask, present = clutter
             if present.any():
+                if clutter_ids.dim() == 3:
+                    clutter_ids = clutter_ids.squeeze(1)
+                if clutter_mask.dim() == 3:
+                    clutter_mask = clutter_mask.squeeze(1)
                 _, clutter_text = self.text_encoder(clutter_ids.to(self.device),
-                                                    clutter_mask.squeeze(1).to(self.device))
+                                                    clutter_mask.to(self.device))
                 clutter_present = present.to(self.device)
+
+        if self.opt.semantic_orth:
+            bg_token_mask = build_bg_token_mask(
+                text_ids_bg,
+                l_mask_bg,
+                scope=self.opt.bg_token_scope,
+                bos_token_id=self.bos_token_id,
+                eos_token_id=self.eos_token_id,
+                with_token_id=self.with_token_id,
+                boilerplate_token_ids=self.boilerplate_token_ids,
+            )
+            return self.model(
+                data, text_sequence, l_mask_fg, text_eot, l_mask_bg,
+                clutter_text=clutter_text, clutter_present=clutter_present,
+                return_clutter_map=return_clutter_map,
+                bg_sequence=bg_sequence, bg_token_mask=bg_token_mask, fg_eot=fg_eot,
+            )
         return self.model(data, text_sequence, l_mask_fg, text_eot, l_mask_bg,
                           clutter_text=clutter_text, clutter_present=clutter_present,
                           return_clutter_map=return_clutter_map)
@@ -215,7 +265,10 @@ class Trainer(object):
         tic = timeit.default_timer()
         if self.train_gate_only:
             self.model.eval()
-            self.model.module.model.background_gates.train()
+            if self.model.module.model.background_gates is not None:
+                self.model.module.model.background_gates.train()
+            if self.model.module.model.semantic_decoupler is not None:
+                self.model.module.model.semantic_decoupler.train()
         else:
             self.model.train()
         train_loss = 0
@@ -387,7 +440,7 @@ class Trainer(object):
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(description="PyTorch ADGNet train")
+    parser = argparse.ArgumentParser(description="PyTorch ADGNet gate-fv12 + SPLGMamba-v2 + Scheme-B")
     parser.add_argument("--name", default='ADGNet', help="experiment description")
 
     parser.add_argument("--trainset", default='IRSTD-1K',
@@ -411,8 +464,8 @@ if __name__ == '__main__':
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
     parser.add_argument("--background-gate", action='store_true', help="enable background phrase spatial gate(s)")
-    parser.add_argument("--gate-levels", default="1", type=str,
-                        help="comma-separated skip levels to gate (subset of 1,2,3,4; e.g. 2 or 1,2,3)")
+    parser.add_argument("--gate-levels", default="1,2", type=str,
+                        help="comma-separated skip levels to gate (subset of 1,2,3,4; default: 1,2)")
     parser.add_argument("--clutter-captions", help="JSON object mapping dataset names to image IDs and clutter phrases")
     parser.add_argument("--train-gate-only", action='store_true', help="freeze the original ADGNet parameters")
     parser.add_argument("--splgmamba", action='store_true', help="enable SDR, local/global Mamba and gated cross-scale fusion")
@@ -421,6 +474,15 @@ if __name__ == '__main__':
     parser.add_argument("--mamba-drop-path", type=float, default=0.1, help="stochastic depth rate for Mamba blocks")
     parser.add_argument("--mamba-backend", choices=('auto', 'torch', 'cuda'), default='auto',
                         help="auto uses the CUDA selective scan on GPU; torch is for small CPU checks")
+
+    # Scheme B options (enabled by default on this branch; --no-semantic-orth disables)
+    parser.add_argument("--semantic-orth", dest="semantic_orth", action="store_true", default=True,
+                        help="enable Scheme B pre-ADBI dual-text semantic orthogonal decoupling (default: enabled)")
+    parser.add_argument("--no-semantic-orth", dest="semantic_orth", action="store_false",
+                        help="disable Scheme B decoupler")
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default="clutter",
+                        help="which DBP word tokens participate in orthogonal clutter pooling (default: clutter)")
+
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
