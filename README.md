@@ -1,15 +1,25 @@
-# ADGNet-IRSTD1K (`gate-fv12` 鍒嗘敮 鈥?闂ㄦ帶灏哄害娑堣瀺: Baseline + Fv1+Fv2)
+# ADGNet-IRSTD1K (`gate-fv12-scheme-b` 分支：Fv1+Fv2 空间门控 + 方案 B 前置语义正交解耦)
 
-鏈垎鏀熀浜?`gate`锛圛RSTD-1K 720/80/201 Phase-1 纭畾鎬у崗璁級锛屽皢鑳屾櫙鐭绌洪棿闂ㄦ帶锛坄BackgroundSpatialGate`锛夋寕杞藉埌 **Fv1+Fv2** 瀵瑰簲鐨勮烦杩炶緭鍑猴紙x0_0_skip (256x256, C=16) + x1_0_skip (128x128, C=32)锛夛紝鏂板鍙傛暟閲?**+34,434**銆?
-- 鍚敤闂ㄦ帶灞傜骇锛歚--gate-levels 1,2`
-- 鎻掑叆浣嶇疆锛氬搴?`dualFusion`锛圓DBI + AFA锛夎緭鍑轰箣鍚庛€丏ecoder 鎷兼帴涔嬪墠锛堜笉鎵板姩 Encoder 楠ㄥ共涓?`DualStreamFusion` 鍐呴儴锛夈€?
-## 鍑嗗鍥哄畾鍒掑垎涓庢潅娉㈢煭璇紙涓?`gate` 鍒嗘敮鍏辩敤鍚屼竴浠?prepared 鐩綍鍗冲彲锛?
+本分支基于 `gate-fv12`（IRSTD-1K 720/80/201 Phase-1 对齐协议），在 **ADBI 入口前**叠加轻量化 **方案 B 双文本语义正交解耦模块（`SemanticOrthogonalDecoupler`，仅 +516 参数）**，与 **ADBI 出口后**的 **Fv1+Fv2 背景空间门控（`BackgroundSpatialGate`，+34,434 参数）**形成结构正交、功能互补的前后双阶段协同：
+
+- **前置（ADBI 入口前，Lv1–Lv4 生效）**：`SemanticOrthogonalDecoupler`（`model/SemanticOrthogonalDecoupler.py`），直接复用原版 CLIP 双路前向产出的闲置特征 $F_{\text{bg}}^{\text{word}}$ 与 $F_{\text{tar}}^{\text{eos}}$（零额外 CLIP 前向），通过目标原型正交纯化杂波词注入 BS 分支、并在 $u_{\text{tar}}^\perp$ 二维纯背景基上对静态 FTP 执行背景排斥动态化（精确恒等初始化），主攻提升目标轮廓完整度与 IoU。
+- **后置（ADBI 出口后，Lv1 & Lv2 生效）**：保留 `gate-fv12` 原版 `BackgroundSpatialGate`（`--gate-levels 1,2`），主攻浅层空间硬虚警压制（降低 Fa）。
+- **总参数增量**：相对 `main` 基线 `+34,950`（相对 `gate-fv12` 仅 `+516`），且 `ADGNet.__init__` 保持与 `gate-fv12` 逐比特一致的初始权重种子序列。
+
+## 训练与测试（直接复用 `gate` 的 prepared 目录）
+
 ```bash
-python experiments/prepare_irstd1k.py --source /home/yyt/MM26-ADGNet/datasets/IRSTD-1K --out /path/to/prepared-irstd1k-gate
+python experiments/run_irstd1k.py train \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201-gate \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-gate-fv12-scheme-b-s42 \
+  --gpu 1 --seed 42
 ```
 
-## 璁粌涓庢祴璇?
 ```bash
-python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k-gate --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-350ep-gate-fv12-s42 --gpu 0 --seed 42
-python experiments/run_irstd1k.py test --prepared /path/to/prepared-irstd1k-gate --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-gate-fv12-test --gpu 0 --ckpt /path/to/best_mIoU_on_IRSTD-1K.pth.tar
+python experiments/run_irstd1k.py test \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201-gate \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-gate-fv12-scheme-b-s42-test \
+  --gpu 1 --ckpt /path/to/best_nIoU_on_IRSTD-1K.pth.tar
 ```

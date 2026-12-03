@@ -1,4 +1,4 @@
-"""Run ADGNet + Fv1+Fv2 background spatial gate with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Fv1+Fv2 background spatial gate + Scheme B (SemanticOrthogonalDecoupler) on IRSTD-1K Phase-1."""
 import argparse
 import json
 import os
@@ -7,8 +7,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "gate_fv12"
+VARIANT = "gate_fv12_scheme_b"
 GATE_LEVELS = "1,2"
+DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
 def main():
@@ -24,6 +25,8 @@ def main():
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
+                        help=f"DBP word token scope for Scheme B orthogonal pooling (default: {DEFAULT_BG_TOKEN_SCOPE})")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -58,6 +61,7 @@ def main():
         "--dataset_dir", str(dataset_dir), "--batchSize", "16", "--num_workers", "4",
         "--seed", str(args.seed), "--threshold", "0.5",
         "--background-gate", "--gate-levels", GATE_LEVELS, "--clutter-captions", str(captions),
+        "--semantic-orth", "--bg-token-scope", str(args.bg_token_scope),
     ]
     if args.mode == "train":
         command += [
