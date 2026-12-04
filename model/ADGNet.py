@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .DualStreamFusion import DualStreamFusion
+from .HardClutterCrossAttn import HardClutterCrossAttn
 
 class ChannelAttention(nn.Module):
     def __init__(self, in_planes, ratio=16):
@@ -80,7 +81,8 @@ class Res_CBAM_block(nn.Module):
 
 class ADGNet(nn.Module):
     def __init__(self, num_classes=1, input_channels=1, block=Res_CBAM_block, # Res_CBAM_block, 
-                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256]):
+                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256], *,
+                 hard_clutter_ca=False, ca_adapter_dim=32, ca_orth_value=True):
         super(ADGNet, self).__init__()
         self.relu = nn.ReLU(inplace = True)
 
@@ -145,6 +147,18 @@ class ADGNet(nn.Module):
                         dropout_local=0.0
         )
 
+        # Instantiated AFTER all baseline modules so every baseline layer receives
+        # bit-for-bit identical RNG initialization under the same seed.
+        self.hard_clutter_ca = (
+            HardClutterCrossAttn(
+                text_dim=512,
+                adapter_dim=ca_adapter_dim,
+                orth_value=ca_orth_value,
+            )
+            if hard_clutter_ca
+            else None
+        )
+
     def _make_layer(self, block, input_channels,  output_channels, num_blocks=1):
         layers = []
         layers.append(block(input_channels, output_channels))
@@ -152,12 +166,18 @@ class ADGNet(nn.Module):
             layers.append(block(output_channels, output_channels))
         return nn.Sequential(*layers)
 
-    def forward(self, input, text_sequence,l_mask_fg,text_eot,l_mask_bg):
+    def forward(self, input, text_sequence,l_mask_fg,text_eot,l_mask_bg, *,
+                bg_sequence=None, bg_token_mask=None, fg_eot=None):
         x0_0 = self.conv0_0(input)#[b, c, h, w]
         x1_0 = self.conv1_0(self.pool(x0_0))
         x2_0 = self.conv2_0(self.pool(x1_0))
         x3_0 = self.conv3_0(self.pool(x2_0))
 
+        # Scheme C: Target-guided 3D Cross-Attention (Q=F_tar^eos [B,1,512], K/V=F_bg^word [B,L,512])
+        # focuses hard-clutter background words into F_bg^eos before all 4 ADBI skips.
+        if self.hard_clutter_ca is not None and bg_sequence is not None and fg_eot is not None:
+            mask = bg_token_mask if bg_token_mask is not None else l_mask_bg
+            text_eot = self.hard_clutter_ca(fg_eot, bg_sequence, mask, text_eot)
 
         # Fuse local/global text features into visual skip connections
         x0_0_skip = self.dualFusion0(x0_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
@@ -186,4 +206,3 @@ class ADGNet(nn.Module):
 
         output = self.final(xf).sigmoid()
         return output
-

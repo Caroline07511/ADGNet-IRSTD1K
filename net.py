@@ -2,15 +2,79 @@ from torch import nn
 from model.ADGNet import ADGNet
 from loss import *
 
+
 class Net(nn.Module):
-    def __init__(self):
+    def __init__(self, *, hard_clutter_ca=False, ca_adapter_dim=32, ca_orth_value=True):
         super(Net, self).__init__()
 
         self.cal_loss = SoftIoULoss()
-        self.model = ADGNet()
+        self.model = ADGNet(
+            hard_clutter_ca=hard_clutter_ca,
+            ca_adapter_dim=ca_adapter_dim,
+            ca_orth_value=ca_orth_value,
+        )
+        self.model_config = dict(
+            hard_clutter_ca=bool(hard_clutter_ca),
+        )
+        if hard_clutter_ca:
+            self.model_config['ca_adapter_dim'] = int(ca_adapter_dim)
+            self.model_config['ca_orth_value'] = bool(ca_orth_value)
 
-    def forward(self, img, text_sequence, l_mask_fg, text_eot, l_mask_bg):
-        return self.model(img, text_sequence, l_mask_fg, text_eot, l_mask_bg)
+    def forward(
+        self,
+        img,
+        text_sequence,
+        l_mask_fg,
+        text_eot,
+        l_mask_bg,
+        *,
+        bg_sequence=None,
+        bg_token_mask=None,
+        fg_eot=None,
+    ):
+        return self.model(
+            img,
+            text_sequence,
+            l_mask_fg,
+            text_eot,
+            l_mask_bg,
+            bg_sequence=bg_sequence,
+            bg_token_mask=bg_token_mask,
+            fg_eot=fg_eot,
+        )
+
+    def validate_checkpoint_config(self, config, *, allow_missing_hard_clutter_ca=False):
+        if config is None:
+            if self.model.hard_clutter_ca is not None and not allow_missing_hard_clutter_ca:
+                raise ValueError(
+                    'Scheme-C resume/test requires checkpoint model_config; '
+                    'use --pretrained to initialize from a legacy baseline checkpoint.'
+                )
+            return
+        expected = dict(self.model_config)
+        actual = dict(config)
+        if allow_missing_hard_clutter_ca and not actual.get('hard_clutter_ca', False):
+            for key in ('hard_clutter_ca', 'ca_adapter_dim', 'ca_orth_value'):
+                actual.pop(key, None)
+                expected.pop(key, None)
+        if actual != expected:
+            raise ValueError(f'Checkpoint architecture differs: saved={actual}, requested={expected}')
+
+    def load_pretrained(self, state_dict, model_config=None):
+        self.validate_checkpoint_config(model_config, allow_missing_hard_clutter_ca=True)
+        merged = dict(state_dict)
+        mod = self.model.hard_clutter_ca
+        if mod is not None:
+            prefix = 'model.hard_clutter_ca.'
+            added = False
+            for name, value in mod.state_dict().items():
+                key = prefix + name
+                if key not in merged:
+                    merged[key] = value
+                    added = True
+            if added:
+                print('Initialized HardClutterCrossAttn from scratch (identity step-0).')
+        self.load_state_dict(merged, strict=True)
 
     def loss(self, pred, gt_mask, epoch=None):
         if epoch is not None:

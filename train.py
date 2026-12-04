@@ -6,10 +6,11 @@ from torch.utils.data import DataLoader
 from net import Net
 from dataset import *
 from metrics import *
+from model.HardClutterCrossAttn import build_bg_token_mask
 import numpy as np
 import os
 import json as _json
-from transformers import CLIPTextModel
+from transformers import CLIPTextModel, CLIPTokenizer
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
 os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
@@ -90,15 +91,34 @@ class Trainer(object):
 
         device = torch.device('cuda')
         self.device = device
-        self.model = Net().to(device)
+        self.model = Net(
+            hard_clutter_ca=opt.hard_clutter_ca,
+            ca_adapter_dim=opt.ca_adapter_dim,
+            ca_orth_value=opt.orth_value,
+        ).to(device)
+        print(f'Model configuration: {self.model.model_config}', flush=True)
         self.text_encoder = TextEncoder().to(device)
+
+        # Resolve CLIP special/template token IDs once for deterministic DBP word masking
+        tokenizer = CLIPTokenizer.from_pretrained('./clip-vit-base-patch16')
+        self.bos_token_id = tokenizer.bos_token_id
+        self.eos_token_id = tokenizer.eos_token_id
+        with_ids = tokenizer.encode('with', add_special_tokens=False)
+        self.with_token_id = with_ids[0] if with_ids else 593
+        boilerplate_ids = []
+        for word in ('an', 'infrared', 'image', 'with'):
+            ids = tokenizer.encode(word, add_special_tokens=False)
+            if len(ids) == 1:
+                boilerplate_ids.append(ids[0])
+        self.boilerplate_token_ids = tuple(boilerplate_ids)
 
         self.epoch_state = 0
         if opt.resume:
             if os.path.exists(opt.resume):
                 print(f"==> Loading resume checkpoint: {opt.resume}")
                 ckpt = torch.load(opt.resume, map_location='cpu', weights_only=False)
-                self.model.load_state_dict(ckpt['state_dict'])
+                self.model.validate_checkpoint_config(ckpt.get('model_config'))
+                self.model.load_state_dict(ckpt['state_dict'], strict=True)
                 self.epoch_state = ckpt['epoch']
                 if opt.scheduler_settings and 'step' in opt.scheduler_settings:
                     opt.scheduler_settings['step'] = [
@@ -115,7 +135,7 @@ class Trainer(object):
             if os.path.exists(opt.pretrained):
                 print(f"==> Loading pretrained weights: {opt.pretrained}")
                 ckpt = torch.load(opt.pretrained, map_location='cpu', weights_only=False)
-                self.model.load_state_dict(ckpt['state_dict'])
+                self.model.load_pretrained(ckpt['state_dict'], ckpt.get('model_config'))
             else:
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {opt.pretrained}")
         self.model = torch.nn.DataParallel(self.model)
@@ -165,11 +185,36 @@ class Trainer(object):
 
     def predict(self, data, text_ids_fg, l_mask_fg, text_ids_bg, l_mask_bg):
         data = data.to(self.device)
-        l_mask_fg = l_mask_fg.squeeze(1).to(self.device)
-        l_mask_bg = l_mask_bg.squeeze(1).to(self.device)
-        _, text_eot = self.text_encoder(text_ids_bg.to(self.device), l_mask_bg)
-        text_sequence, _ = self.text_encoder(text_ids_fg.to(self.device), l_mask_fg)
+        if text_ids_fg.dim() == 3:
+            text_ids_fg = text_ids_fg.squeeze(1)
+        if text_ids_bg.dim() == 3:
+            text_ids_bg = text_ids_bg.squeeze(1)
+        if l_mask_fg.dim() == 3:
+            l_mask_fg = l_mask_fg.squeeze(1)
+        if l_mask_bg.dim() == 3:
+            l_mask_bg = l_mask_bg.squeeze(1)
+        text_ids_fg = text_ids_fg.to(self.device)
+        text_ids_bg = text_ids_bg.to(self.device)
+        l_mask_fg = l_mask_fg.to(self.device)
+        l_mask_bg = l_mask_bg.to(self.device)
 
+        bg_sequence, text_eot = self.text_encoder(text_ids_bg, l_mask_bg)
+        text_sequence, fg_eot = self.text_encoder(text_ids_fg, l_mask_fg)
+
+        if self.opt.hard_clutter_ca:
+            bg_token_mask = build_bg_token_mask(
+                text_ids_bg,
+                l_mask_bg,
+                scope=self.opt.bg_token_scope,
+                bos_token_id=self.bos_token_id,
+                eos_token_id=self.eos_token_id,
+                with_token_id=self.with_token_id,
+                boilerplate_token_ids=self.boilerplate_token_ids,
+            )
+            return self.model(
+                data, text_sequence, l_mask_fg, text_eot, l_mask_bg,
+                bg_sequence=bg_sequence, bg_token_mask=bg_token_mask, fg_eot=fg_eot,
+            )
         return self.model(data, text_sequence, l_mask_fg, text_eot, l_mask_bg)
 
     def train(self, epoch):
@@ -243,6 +288,7 @@ class Trainer(object):
                     save_checkpoint({
                         'epoch': epoch + 1,
                         'state_dict': self.model.module.state_dict(),
+                        'model_config': self.model.module.model_config,
                         'eval_pixAcc': eval_pixAcc,
                         'eval_mIoU': eval_mIoU,
                         'eval_nIoU': eval_nIoU,
@@ -260,6 +306,7 @@ class Trainer(object):
                     save_checkpoint({
                         'epoch': epoch + 1,
                         'state_dict': self.model.module.state_dict(),
+                        'model_config': self.model.module.model_config,
                         'eval_pixAcc': eval_pixAcc,
                         'eval_mIoU': eval_mIoU,
                         'eval_nIoU': eval_nIoU,
@@ -287,7 +334,8 @@ class Trainer(object):
         ToImg = transforms.ToPILImage()
 
         ckpt = torch.load(self.opt.ckpt, map_location='cpu', weights_only=False)
-        self.model.module.load_state_dict(ckpt['state_dict'])
+        self.model.module.validate_checkpoint_config(ckpt.get('model_config'))
+        self.model.module.load_state_dict(ckpt['state_dict'], strict=True)
         self.model.eval()
 
         for dkey in self.val_loaders.keys():
@@ -330,7 +378,7 @@ class Trainer(object):
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(description="PyTorch ADGNet train")
+    parser = argparse.ArgumentParser(description="PyTorch ADGNet Scheme C (3D Hard-Clutter Cross-Attention)")
     parser.add_argument("--name", default='ADGNet', help="experiment description")
 
     parser.add_argument("--trainset", default='IRSTD-1K',
@@ -354,6 +402,20 @@ if __name__ == '__main__':
     parser.add_argument("--pretrained", default=None, type=str, help="pretrained checkpoint path")
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
 
+    # Scheme C options (enabled by default on this branch; --no-hard-clutter-ca disables)
+    parser.add_argument("--hard-clutter-ca", dest="hard_clutter_ca", action="store_true", default=True,
+                        help="enable Scheme C 3D target-guided hard-clutter cross-attention (default: enabled)")
+    parser.add_argument("--no-hard-clutter-ca", dest="hard_clutter_ca", action="store_false",
+                        help="disable Scheme C module")
+    parser.add_argument("--ca-adapter-dim", type=int, default=32,
+                        help="shared low-rank residual adapter width for Q/K (0 disables, default: 32)")
+    parser.add_argument("--orth-value", dest="orth_value", action="store_true", default=True,
+                        help="remove target-parallel component from V before aggregation (default: enabled)")
+    parser.add_argument("--no-orth-value", dest="orth_value", action="store_false",
+                        help="use raw F_bg^word directly as V without orthogonal projection")
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default="clutter",
+                        help="which DBP word tokens participate in cross-attention (default: clutter)")
+
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
@@ -373,6 +435,9 @@ if __name__ == '__main__':
     parser.add_argument("--mode", type=str, default='train', help="train or test")
     parser.add_argument("--test_freq", type=int, default=5, help="evaluation frequency (epochs)")
     args = parser.parse_args()
+
+    if args.ca_adapter_dim < 0:
+        parser.error('--ca-adapter-dim must be non-negative')
 
     args.testset = args.testset.split('/')
 

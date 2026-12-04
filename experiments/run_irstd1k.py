@@ -1,4 +1,4 @@
-"""Run the ADGNet baseline with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Scheme C (3D Hard-Clutter Cross-Attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "baseline"
+VARIANT = "scheme_c_hard_clutter_ca"
+DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
 def main():
@@ -23,9 +24,19 @@ def main():
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--ca-adapter-dim", type=int, default=32,
+                        help="Shared low-rank residual adapter width for Q/K (0 disables, default: 32)")
+    parser.add_argument("--orth-value", dest="orth_value", action="store_true", default=True,
+                        help="Remove target-parallel component from V before aggregation (default: enabled)")
+    parser.add_argument("--no-orth-value", dest="orth_value", action="store_false",
+                        help="Use raw F_bg^word directly as V")
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
+                        help=f"DBP word token scope for hard-clutter cross-attention (default: {DEFAULT_BG_TOKEN_SCOPE})")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
+    if args.ca_adapter_dim < 0:
+        parser.error("--ca-adapter-dim must be non-negative")
     if args.mode == "test" and args.ckpt is None:
         parser.error("--ckpt is required in test mode")
     if args.mode == "train" and args.ckpt is not None:
@@ -53,6 +64,10 @@ def main():
         "--name", name, "--mode", args.mode, "--trainset", "IRSTD-1K", "--testset", "IRSTD-1K",
         "--dataset_dir", str(dataset_dir), "--batchSize", "16", "--num_workers", "4",
         "--seed", str(args.seed), "--threshold", "0.5",
+        "--hard-clutter-ca",
+        "--ca-adapter-dim", str(args.ca_adapter_dim),
+        "--orth-value" if args.orth_value else "--no-orth-value",
+        "--bg-token-scope", str(args.bg_token_scope),
     ]
     if args.mode == "train":
         command += [
