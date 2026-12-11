@@ -1,4 +1,4 @@
-"""Run standalone ADGNet + SPLGMamba (without Fv1 gate) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + SPLGMamba-v2 (without Fv1/Fv2 gate) + Scheme C (3D Hard-Clutter Cross-Attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "splgmamba_v2"
+VARIANT = "splgmamba_v2_scheme_c"
+DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
 def main():
@@ -26,20 +27,34 @@ def main():
     parser.add_argument("--mamba-state-dim", type=int, default=8)
     parser.add_argument("--mamba-drop-path", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--ca-adapter-dim", type=int, default=32,
+                        help="Shared low-rank residual adapter width for Q/K (0 disables, default: 32)")
+    parser.add_argument("--orth-value", dest="orth_value", action="store_true", default=True,
+                        help="Remove target-parallel component from V before aggregation (default: enabled)")
+    parser.add_argument("--no-orth-value", dest="orth_value", action="store_false",
+                        help="Use raw F_bg^word directly as V")
+    parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
+                        help=f"DBP word token scope for hard-clutter cross-attention (default: {DEFAULT_BG_TOKEN_SCOPE})")
+    parser.add_argument("--pretrained", type=Path, help="Optional pretrained checkpoint path (train mode only)")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
     if args.mamba_window_size < 1 or args.mamba_state_dim < 1:
         parser.error("Mamba window size and state dimension must be positive")
+    if args.ca_adapter_dim < 0:
+        parser.error("--ca-adapter-dim must be non-negative")
     if args.mode == "test" and args.ckpt is None:
         parser.error("--ckpt is required in test mode")
     if args.mode == "train" and args.ckpt is not None:
         parser.error("--ckpt is only accepted in test mode")
+    if args.mode == "test" and args.pretrained is not None:
+        parser.error("--pretrained is only accepted in train mode")
 
     prepared = args.prepared.resolve(strict=True)
     clip = args.clip.resolve(strict=True)
     if not clip.is_dir():
         parser.error("--clip must be a directory")
+    pretrained = args.pretrained.resolve(strict=True) if args.pretrained else None
     ckpt = args.ckpt.resolve(strict=True) if args.ckpt else None
     run_dir = args.run_dir.resolve()
     if run_dir.exists():
@@ -63,8 +78,14 @@ def main():
         "--mamba-state-dim", str(args.mamba_state_dim),
         "--mamba-drop-path", str(args.mamba_drop_path),
         "--mamba-backend", "cuda",
+        "--hard-clutter-ca",
+        "--ca-adapter-dim", str(args.ca_adapter_dim),
+        "--orth-value" if args.orth_value else "--no-orth-value",
+        "--bg-token-scope", str(args.bg_token_scope),
     ]
     if args.mode == "train":
+        if pretrained is not None:
+            command += ["--pretrained", str(pretrained)]
         command += [
             "--epochs", str(args.epochs),
             "--test_freq", str(args.test_freq),

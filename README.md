@@ -1,16 +1,51 @@
-# ADGNet-IRSTD1K (`splgmamba-v2` 鍒嗘敮 鈥?Exp 2.3v2: Scale-Aligned SPLGMamba-v2锛屾棤 Fv1)
+# ADGNet-IRSTD1K (`splgmamba-v2-scheme-c` 分支 — 纯净版 SPLGMamba-v2 + 方案 C 三维硬杂波 Cross-Attention)
 
-鏈垎鏀熀浜?`splgmamba`锛圛RSTD-1K 720/80/201 Phase 1 鍗忚锛夛紝閽堝 v1 瀹為獙鏆撮湶鐨勫垎杈ㄧ巼閿欓厤銆佺獥鍙ｈ竟鐣屾埅鏂€佸綊涓€鍖?鍒濆鍖栨壈鍔ㄥ強杩囨嫙鍚堥棶棰樿繘琛屼簡绯荤粺閲嶆瀯锛?
-## 鏍稿績鏋舵瀯鏀硅繘锛圫PLGMamba-v2锛?
-1. **灏哄害涓ユ牸瀵归綈锛圫cale-Aligned 4-Stage Mamba锛?*锛?   - `x0_0` (`256脳256`, `C=16`)锛?*鐩磋繛 `conv0_0 鈫?DualStreamFusion 0`**锛堜笉鍔?SDR/Mamba锛屼繚鎶?1~3px 绾㈠灏忕洰鏍囷級锛?   - `x1_0` (`128脳128`, `C=32`)锛歚SDR' 鈫?Local Mamba' (w=16, 64 wins 脳 256 tokens)`锛?   - `x2_0` (`64脳64`, `C=64`)锛歚SDR' 鈫?Local Mamba' (w=8, 4096 tokens 鈫?64 wins 脳 64 tokens)`锛?   - `x3_0` (`32脳32`, `C=128`)锛歚SDR' 鈫?Global Mamba' (L=1024)`锛?   - `x4_0` (`16脳16`, `C=256`)锛歚conv4_0 鈫?Global Mamba' (L=256)`锛堟棤 SDR'锛夈€?2. **妯″潡鍐呴儴淇**锛?   - **`SDR'`**锛歚BatchNorm2d` 鏇夸唬 `GroupNorm(1, C)`锛沗Avg+Max` 鍙屾睜鍖栭€氶亾娉ㄦ剰鍔涳紙`hidden=max(C//4, 8)`锛夛紱澶栧洿闆跺垵濮嬪寲娈嬪樊锛坄alpha=0` 绮剧‘鎭掔瓑鍒濆鍖栵級銆?   - **`Local/Global Mamba'`**锛歚in_proj` 鎷嗗嚭淇″彿 `s` 涓庨棬鎺?`z` 鍚庯紝**浠呭 `s` 鍦ㄥ垏绐楀墠鍋氭暣鍥?`3脳3 DWConv + SiLU`**锛屼繚鐣欒法绐楄竟鐣岃繛閫氭€э紱`dt_rank=max(ceil(C/16), 4)`锛涚Щ闄ゅ啑浣?`2脳 FFN` 骞跺姞鍏?`DropPath(0.1)`銆?   - **`GCSF'`**锛氳В鐮佸櫒鍏ュ彛鍗曟 `Bilinear 鈫慲锛涘唴閮?`1脳1 Proj(T)` 涓?`L` 鎷兼帴璁＄畻闂ㄦ帶鍜屽€欓€夌壒寰侊紝`gamma=0` 绮剧‘鎭掔瓑鍒濆鍖栵紱澶栭儴瑙ｇ爜鍣ㄤ粛鎷兼帴鏈姇褰辩殑 `T`銆?3. **浼樺寲涓庤缁冪ǔ瀹氭€?*锛?   - `AdamW` 瀵?`A_log`銆乣D`銆乣dt_proj_bias`銆佹墍鏈夋畫宸?scale銆乣Norm` 鍜?`bias` 璁剧疆 `weight_decay=0.0`锛?   - 鍔犲叆 `grad_clip=1.0` 鍜?10-epoch 绾挎€?Warmup锛坄CosineAnnealingLRw10`锛夈€?
-## 鍑嗗鍥哄畾鍒掑垎
+本分支基于 `splgmamba-v2`（IRSTD-1K 720/80/201 Phase-1 对齐协议），在**不引入外部 `Clutter Phrase` 标注与 `BackgroundSpatialGate`**、**零额外 CLIP 前向开销**、**原版 `DualStreamFusion (ADBI+AFA)` 内部零改动**的前提下，将视觉侧 **Scale-Aligned SPLGMamba-v2** 与文本侧 **方案 C (`HardClutterCrossAttn`)** 正交融合：
+
+1. **视觉侧 — Scale-Aligned SPLGMamba-v2（跳连前置精炼 + Bottleneck + 解码器 GCSF'）**：
+   - `Lv1 (256², C=16)`：直连跳连（无 SDR/Mamba），保护 1~3px 极弱红外小目标；
+   - `Lv2 (128², C=32)`：`SDR' (α=0) → Local Mamba' (w=16)`；
+   - `Lv3 (64², C=64)`：`SDR' (α=0) → Local Mamba' (w=8)`；
+   - `Lv4 (32², C=128)`：`SDR' (α=0) → Global Mamba' (L=1024)`；
+   - `Lv5 Bottleneck (16², C=256)`：`Global Mamba' (L=256)`（无 SDR'）；
+   - 解码器 `Lv1~Lv4`：零初始化门控跨尺度融合 `GCSF' (γ=0)`。
+2. **文本侧 — 方案 C (`HardClutterCrossAttn`, `+16,898` 参数)**：
+   - 激活原版冻结 CLIP 闲置的 $F_{\text{tar}}^{\text{eos}}$（升维为三维 Query `[B, 1, 512]`）与 $F_{\text{bg}}^{\text{word}}$（`with` 之后的有效杂波词作为 `K, V`），通过 CLIP 锚定共享低秩度量（`adapter_dim=32`）与温度缩放聚焦最易触发虚警的硬杂波词；
+   - 默认开启 `--orth-value`（`V_⊥` 剥离目标平行分量，防止误压真值目标），经零初始化有界门控 $\tanh(\gamma)$ 残差融回 $F_{\text{bg}}^{\text{eos}}$ 并同步注入全部 4 级 ADBI 的 BS 分支；
+   - 实例位于所有基线与 `SPLGMamba-v2` 模块之后，保持相同 seed 下上游权重逐比特一致且 Step-0 与 `splgmamba-v2` 精确恒等。
+
+## 参数量
+
+- `main` 基线 ADGNet：`4,655,179`（`4.6552 M`）
+- `splgmamba-v2`（纯净版，无门控）：`6,133,995`（`6.1340 M`）
+- `+ HardClutterCrossAttn`（`adapter_dim=32`）：`+16,898`（`+16.90 K`，`+0.28%`）
+- **总可训练参数**：`6,150,893`（`6.1509 M`）
+
+## 训练与测试（直接复用标准 `irstd1k-prepared-720-80-201` 目录，无需额外杂波短语）
 
 ```bash
-python experiments/prepare_irstd1k.py --source /home/yyt/MM26-ADGNet/datasets/IRSTD-1K --out /path/to/prepared-irstd1k
+export PYTHONPATH="/home/yyt/adgnet_runs/vmamba-l2-reference/runtime:${PYTHONPATH:-}"
+
+python experiments/run_irstd1k.py train \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201 \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-splgmamba-v2-scheme-c-s42 \
+  --gpu 2 --seed 42
 ```
 
-## 璁粌涓庢祴璇?
 ```bash
-python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-splgmamba-v2-train --gpu 0 --seed 42
-python experiments/run_irstd1k.py test --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-splgmamba-v2-test --gpu 0 --ckpt /path/to/best_mIoU_on_IRSTD-1K.pth.tar
+export PYTHONPATH="/home/yyt/adgnet_runs/vmamba-l2-reference/runtime:${PYTHONPATH:-}"
+
+python experiments/run_irstd1k.py test \
+  --prepared /home/yyt/adgnet_runs/irstd1k-prepared-720-80-201 \
+  --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 \
+  --run-dir /home/yyt/adgnet_runs/irstd1k-350ep-splgmamba-v2-scheme-c-s42-test \
+  --gpu 2 --ckpt /path/to/best_mIoU_on_IRSTD-1K.pth.tar
+```
+
+## 工程单元测试
+
+```bash
+PYTHONPATH="/home/yyt/adgnet_runs/vmamba-l2-reference/runtime:${PYTHONPATH:-}" \
+  python -m unittest discover -s tests -v
 ```
