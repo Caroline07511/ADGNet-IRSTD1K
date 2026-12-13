@@ -1,4 +1,4 @@
-"""Run the ADGNet baseline with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + IR-ACA (lightweight deep-to-shallow adjacent cross-attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -23,6 +23,11 @@ def main():
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="Early stopping patience in epochs on val mIoU (0 disables, default: 0)")
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--ir-aca", dest="ir_aca", action="store_true", default=True)
+    parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa")
+    parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True)
+    parser.add_argument("--no-top-aca", dest="top_aca", action="store_false")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -46,13 +51,20 @@ def main():
 
     run_dir.mkdir(parents=True)
     (run_dir / "clip-vit-base-patch16").symlink_to(clip, target_is_directory=True)
-    name = f"IRSTD1K_{VARIANT}_bs16_s{args.seed}" if args.mode == "train" else f"IRSTD1K_{VARIANT}_test"
+    if args.ir_aca:
+        variant = f"ir_aca_{args.aca_pos}" + ("" if args.top_aca else "_notop")
+    else:
+        variant = VARIANT
+    name = f"IRSTD1K_{variant}_bs16_s{args.seed}" if args.mode == "train" else f"IRSTD1K_{variant}_test"
 
     command = [
         sys.executable, "-u", "-B", str(ROOT / "train.py"),
         "--name", name, "--mode", args.mode, "--trainset", "IRSTD-1K", "--testset", "IRSTD-1K",
         "--dataset_dir", str(dataset_dir), "--batchSize", "16", "--num_workers", "4",
         "--seed", str(args.seed), "--threshold", "0.5",
+        "--ir-aca" if args.ir_aca else "--no-ir-aca",
+        "--aca-pos", str(args.aca_pos),
+        "--top-aca" if args.top_aca else "--no-top-aca",
     ]
     if args.mode == "train":
         command += [
@@ -81,7 +93,7 @@ def main():
     (run_dir / "command.json").write_text(json.dumps(command, indent=2) + "\n", encoding="utf-8")
     log_path = run_dir / f"{args.mode}.log"
     with log_path.open("wb") as log:
-        print(f"Running {VARIANT} {args.mode}; log: {log_path}", flush=True)
+        print(f"Running {variant} {args.mode}; log: {log_path}", flush=True)
         subprocess.run(command, cwd=run_dir, env=environment, stdout=log, stderr=subprocess.STDOUT, check=True)
 
     if args.mode == "train":

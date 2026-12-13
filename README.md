@@ -2,7 +2,7 @@
 
 本仓库固定使用 IRSTD-1K 的 **720 张训练 / 80 张验证 / 201 张测试**三划分。保留官方 201 张测试集，训练集与验证集沿用固定划分名单（`experiments/splits/`）。
 
-**`main` 分支是 Phase 1 Baseline**：完整原版 ADGNet，保留前景/背景文本引导，不包含新增门控或 Mamba 模块，并统一了确定性训练与防过拟合底座。
+**`ir-aca` 分支（基于 `main` Phase 1 Baseline）**：在保留原版 4 层 `ADBI + AFA` 的基础上，新增轻量化、严格 CUDA 确定性的深→浅相邻跨尺度交叉门控模块 `IR-ACA`（`model/IR_ACA.py`，约 +0.080M 参数），支持通过 `--aca-pos after_afa`（默认，文本增强后的视觉层间交互）与 `--aca-pos before_adbi`（纯视觉层间预交互）进行位置对比消融。
 
 ## Phase 1 训练协议
 
@@ -22,10 +22,14 @@
 python experiments/prepare_irstd1k.py --source /home/yyt/MM26-ADGNet/datasets/IRSTD-1K --out /path/to/prepared-irstd1k
 ```
 
-## 训练 Baseline
+## 训练 IR-ACA（默认 `after_afa`，可切换 `before_adbi`）
 
 ```bash
-python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-baseline-train --gpu 0 --seed 42
+# 1) 放在 AFA 之后（默认）
+python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-ir-aca-after-afa --gpu 1 --seed 42 --ir-aca --aca-pos after_afa
+
+# 2) 放在 ADBI 之前（纯视觉预交互对照）
+python experiments/run_irstd1k.py train --prepared /path/to/prepared-irstd1k --clip /home/yyt/MM26-ADGNet/clip-vit-base-patch16 --run-dir /path/to/irstd1k-ir-aca-before-adbi --gpu 1 --seed 42 --ir-aca --aca-pos before_adbi
 ```
 
 训练完成后，`selected_checkpoint` 记录验证集 `best_mIoU` 权重路径，`selected_niou_checkpoint` 记录 `best_nIoU` 权重路径。

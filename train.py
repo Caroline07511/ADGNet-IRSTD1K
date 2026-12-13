@@ -90,7 +90,11 @@ class Trainer(object):
 
         device = torch.device('cuda')
         self.device = device
-        self.model = Net().to(device)
+        self.model = Net(
+            ir_aca=opt.ir_aca,
+            aca_pos=opt.aca_pos,
+            apply_top_aca=opt.top_aca,
+        ).to(device)
         self.text_encoder = TextEncoder().to(device)
 
         self.epoch_state = 0
@@ -355,6 +359,16 @@ if __name__ == '__main__':
     parser.add_argument("--ckpt", default=None, type=str, help="inference checkpoint path (--mode test)")
 
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
+    parser.add_argument("--ir-aca", dest="ir_aca", action="store_true", default=False,
+                        help="enable 4-level lightweight IR-ACA cross-scale skip interaction")
+    parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false",
+                        help="disable IR-ACA (pure ADGNet baseline)")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa",
+                        help="placement of IR-ACA: after_afa (default) or before_adbi")
+    parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True,
+                        help="include full-resolution (x0_0, x1_0) pair in IR-ACA")
+    parser.add_argument("--no-top-aca", dest="top_aca", action="store_false",
+                        help="skip full-resolution (x0_0, x1_0) pair to save memory/FLOPs")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
     parser.add_argument("--optimizer_name", default='AdamW', type=str, help="AdamW, Adam, Adagrad, SGD")

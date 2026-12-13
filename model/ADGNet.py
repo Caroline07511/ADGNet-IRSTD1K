@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .DualStreamFusion import DualStreamFusion
+from .IR_ACA import IR_ACA_Pyramid
 
 class ChannelAttention(nn.Module):
     def __init__(self, in_planes, ratio=16):
@@ -80,7 +81,8 @@ class Res_CBAM_block(nn.Module):
 
 class ADGNet(nn.Module):
     def __init__(self, num_classes=1, input_channels=1, block=Res_CBAM_block, # Res_CBAM_block, 
-                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256]):
+                 num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256],
+                 ir_aca=False, aca_pos='after_afa', apply_top_aca=True):
         super(ADGNet, self).__init__()
         self.relu = nn.ReLU(inplace = True)
 
@@ -145,6 +147,16 @@ class ADGNet(nn.Module):
                         dropout_local=0.0
         )
 
+        if aca_pos not in ('after_afa', 'before_adbi'):
+            raise ValueError(f"Unsupported aca_pos: {aca_pos}")
+        self.aca_pos = aca_pos
+        # Instantiated AFTER all baseline modules to preserve baseline RNG init order.
+        self.ir_aca = (
+            IR_ACA_Pyramid(dims=tuple(dim[:4]), apply_top=apply_top_aca)
+            if ir_aca
+            else None
+        )
+
     def _make_layer(self, block, input_channels,  output_channels, num_blocks=1):
         layers = []
         layers.append(block(input_channels, output_channels))
@@ -159,11 +171,23 @@ class ADGNet(nn.Module):
         x3_0 = self.conv3_0(self.pool(x2_0))
 
 
+        # Optional visual-only cross-scale interaction BEFORE ADBI + AFA
+        if self.ir_aca is not None and self.aca_pos == 'before_adbi':
+            x0_0_in, x1_0_in, x2_0_in, x3_0_in = self.ir_aca(x0_0, x1_0, x2_0, x3_0)
+        else:
+            x0_0_in, x1_0_in, x2_0_in, x3_0_in = x0_0, x1_0, x2_0, x3_0
+
         # Fuse local/global text features into visual skip connections
-        x0_0_skip = self.dualFusion0(x0_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
-        x1_0_skip = self.dualFusion1(x1_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
-        x2_0_skip = self.dualFusion2(x2_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
-        x3_0_skip = self.dualFusion3(x3_0, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+        x0_0_skip = self.dualFusion0(x0_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+        x1_0_skip = self.dualFusion1(x1_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+        x2_0_skip = self.dualFusion2(x2_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+        x3_0_skip = self.dualFusion3(x3_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
+
+        # Default: deep-to-shallow cross-scale interaction AFTER ADBI + AFA
+        if self.ir_aca is not None and self.aca_pos == 'after_afa':
+            x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = self.ir_aca(
+                x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip
+            )
 
 
         x4_0 = self.conv4_0(self.pool(x3_0))
