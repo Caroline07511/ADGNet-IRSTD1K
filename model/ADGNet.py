@@ -82,7 +82,7 @@ class Res_CBAM_block(nn.Module):
 class ADGNet(nn.Module):
     def __init__(self, num_classes=1, input_channels=1, block=Res_CBAM_block, # Res_CBAM_block, 
                  num_blocks=[2, 2, 2, 2], nb_filter=[16, 32, 64, 128, 256],
-                 ir_aca=False, aca_pos='after_afa', apply_top_aca=True):
+                 ir_aca=False, aca_pos='before_adbi', apply_top_aca=True):
         super(ADGNet, self).__init__()
         self.relu = nn.ReLU(inplace = True)
 
@@ -171,7 +171,7 @@ class ADGNet(nn.Module):
         x3_0 = self.conv3_0(self.pool(x2_0))
 
 
-        # Optional visual-only cross-scale interaction BEFORE ADBI + AFA
+        # Default on this branch: pure visual cross-scale interaction BEFORE ADBI + AFA
         if self.ir_aca is not None and self.aca_pos == 'before_adbi':
             x0_0_in, x1_0_in, x2_0_in, x3_0_in = self.ir_aca(x0_0, x1_0, x2_0, x3_0)
         else:
@@ -183,7 +183,7 @@ class ADGNet(nn.Module):
         x2_0_skip = self.dualFusion2(x2_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
         x3_0_skip = self.dualFusion3(x3_0_in, text_sequence, text_eot, l_mask_fg,l_mask_bg)#[b, c, h, w]
 
-        # Default: deep-to-shallow cross-scale interaction AFTER ADBI + AFA
+        # Optional: deep-to-shallow cross-scale interaction AFTER ADBI + AFA
         if self.ir_aca is not None and self.aca_pos == 'after_afa':
             x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = self.ir_aca(
                 x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip

@@ -3,7 +3,7 @@ from model.ADGNet import ADGNet
 from loss import *
 
 class Net(nn.Module):
-    def __init__(self, ir_aca=False, aca_pos='after_afa', apply_top_aca=True):
+    def __init__(self, ir_aca=False, aca_pos='before_adbi', apply_top_aca=True):
         super(Net, self).__init__()
 
         self.cal_loss = SoftIoULoss()

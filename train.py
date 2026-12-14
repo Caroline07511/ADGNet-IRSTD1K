@@ -363,8 +363,8 @@ if __name__ == '__main__':
                         help="enable 4-level lightweight IR-ACA cross-scale skip interaction")
     parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false",
                         help="disable IR-ACA (pure ADGNet baseline)")
-    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa",
-                        help="placement of IR-ACA: after_afa (default) or before_adbi")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="before_adbi",
+                        help="placement of IR-ACA: before_adbi (default on this branch) or after_afa")
     parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True,
                         help="include full-resolution (x0_0, x1_0) pair in IR-ACA")
     parser.add_argument("--no-top-aca", dest="top_aca", action="store_false",

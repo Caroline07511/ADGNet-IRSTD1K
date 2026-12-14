@@ -1,4 +1,4 @@
-"""Run ADGNet + IR-ACA (lightweight deep-to-shallow adjacent cross-attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + IR-ACA (before_adbi position ablation: pure visual pre-interaction before ADBI+AFA) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--ir-aca", dest="ir_aca", action="store_true", default=True)
     parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false")
-    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="before_adbi")
     parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True)
     parser.add_argument("--no-top-aca", dest="top_aca", action="store_false")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
