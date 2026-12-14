@@ -95,6 +95,9 @@ class Trainer(object):
             hard_clutter_ca=opt.hard_clutter_ca,
             ca_adapter_dim=opt.ca_adapter_dim,
             ca_orth_value=opt.orth_value,
+            ir_aca=opt.ir_aca,
+            aca_pos=opt.aca_pos,
+            apply_top_aca=opt.top_aca,
         ).to(device)
         print(f'Model configuration: {self.model.model_config}', flush=True)
         self.text_encoder = TextEncoder().to(device)
@@ -415,6 +418,18 @@ if __name__ == '__main__':
                         help="use raw F_bg^word directly as V without orthogonal projection")
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default="clutter",
                         help="which DBP word tokens participate in cross-attention (default: clutter)")
+
+    # IR-ACA options (enabled by default after AFA on this branch)
+    parser.add_argument("--ir-aca", dest="ir_aca", action="store_true", default=True,
+                        help="enable 4-level lightweight IR-ACA cross-scale skip interaction (default: enabled)")
+    parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false",
+                        help="disable IR-ACA module")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa",
+                        help="placement of IR-ACA: after_afa (default) or before_adbi")
+    parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True,
+                        help="include full-resolution (x0_0, x1_0) pair in IR-ACA")
+    parser.add_argument("--no-top-aca", dest="top_aca", action="store_false",
+                        help="skip full-resolution (x0_0, x1_0) pair")
 
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 

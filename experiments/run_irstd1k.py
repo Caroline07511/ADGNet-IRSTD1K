@@ -1,4 +1,4 @@
-"""Run ADGNet + Scheme C (3D Hard-Clutter Cross-Attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Scheme C + IR-ACA (after_afa) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "scheme_c_hard_clutter_ca"
+VARIANT = "scheme_c_ir_aca"
 DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
@@ -32,6 +32,11 @@ def main():
                         help="Use raw F_bg^word directly as V")
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
                         help=f"DBP word token scope for hard-clutter cross-attention (default: {DEFAULT_BG_TOKEN_SCOPE})")
+    parser.add_argument("--ir-aca", dest="ir_aca", action="store_true", default=True)
+    parser.add_argument("--no-ir-aca", dest="ir_aca", action="store_false")
+    parser.add_argument("--aca-pos", choices=("after_afa", "before_adbi"), default="after_afa")
+    parser.add_argument("--top-aca", dest="top_aca", action="store_true", default=True)
+    parser.add_argument("--no-top-aca", dest="top_aca", action="store_false")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -68,6 +73,9 @@ def main():
         "--ca-adapter-dim", str(args.ca_adapter_dim),
         "--orth-value" if args.orth_value else "--no-orth-value",
         "--bg-token-scope", str(args.bg_token_scope),
+        "--ir-aca" if args.ir_aca else "--no-ir-aca",
+        "--aca-pos", str(args.aca_pos),
+        "--top-aca" if args.top_aca else "--no-top-aca",
     ]
     if args.mode == "train":
         command += [
