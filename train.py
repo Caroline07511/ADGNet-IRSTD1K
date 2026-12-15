@@ -95,8 +95,13 @@ class Trainer(object):
             hard_clutter_ca=opt.hard_clutter_ca,
             ca_adapter_dim=opt.ca_adapter_dim,
             ca_orth_value=opt.orth_value,
+            fusion_type=opt.fusion_type,
+            fdcsb_text_latent=opt.fdcsb_text_latent,
+            fdcsb_num_bases=opt.fdcsb_num_bases,
+            fdcsb_cross_scale=opt.fdcsb_cross_scale,
         ).to(device)
-        print(f'Model configuration: {self.model.model_config}', flush=True)
+        n_params = sum(param.numel() for param in self.model.parameters())
+        print(f'Model configuration: {self.model.model_config} | Params: {n_params:,}', flush=True)
         self.text_encoder = TextEncoder().to(device)
 
         # Resolve CLIP special/template token IDs once for deterministic DBP word masking
@@ -416,6 +421,18 @@ if __name__ == '__main__':
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default="clutter",
                         help="which DBP word tokens participate in cross-attention (default: clutter)")
 
+    # FD-CSB skip-bridge replacement options (replaces 4-level ADBI + AFA)
+    parser.add_argument("--fusion-type", choices=("adbi_afa", "fdcsb"), default="fdcsb",
+                        help="skip-connection fusion module (default: fdcsb replacing 4x ADBI+AFA)")
+    parser.add_argument("--fdcsb-text-latent", type=int, default=64,
+                        help="shared CLIP text bottleneck width in FD-CSB (default: 64)")
+    parser.add_argument("--fdcsb-num-bases", type=int, default=4,
+                        help="number of 3x3 DWConv basis kernels in HF dynamic routing (default: 4)")
+    parser.add_argument("--fdcsb-cross-scale", dest="fdcsb_cross_scale", action="store_true", default=True,
+                        help="enable Stage 2 4-level asymmetric LF/HF cross-scale fusion (default: enabled)")
+    parser.add_argument("--no-fdcsb-cross-scale", dest="fdcsb_cross_scale", action="store_false",
+                        help="disable Stage 2 cross-scale fusion (ablation mode)")
+
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
@@ -438,6 +455,10 @@ if __name__ == '__main__':
 
     if args.ca_adapter_dim < 0:
         parser.error('--ca-adapter-dim must be non-negative')
+    if args.fusion_type == 'fdcsb' and not args.hard_clutter_ca:
+        parser.error('--fusion-type fdcsb requires --hard-clutter-ca')
+    if args.fdcsb_text_latent <= 0 or args.fdcsb_num_bases <= 0:
+        parser.error('--fdcsb-text-latent and --fdcsb-num-bases must be positive')
 
     args.testset = args.testset.split('/')
 

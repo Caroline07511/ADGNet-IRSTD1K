@@ -1,4 +1,5 @@
-"""Run ADGNet + Scheme C (3D Hard-Clutter Cross-Attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Scheme C + FD-CSB (Frequency-Decoupled Cross-Scale & Dual-Text Bridge)
+with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "scheme_c_hard_clutter_ca"
+VARIANT = "scheme_c_fdcsb"
 DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
@@ -32,11 +33,23 @@ def main():
                         help="Use raw F_bg^word directly as V")
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
                         help=f"DBP word token scope for hard-clutter cross-attention (default: {DEFAULT_BG_TOKEN_SCOPE})")
+    parser.add_argument("--fusion-type", choices=("adbi_afa", "fdcsb"), default="fdcsb",
+                        help="Skip-connection fusion module (default: fdcsb replacing 4x ADBI+AFA)")
+    parser.add_argument("--fdcsb-text-latent", type=int, default=64,
+                        help="Shared CLIP text bottleneck dimension in FD-CSB (default: 64)")
+    parser.add_argument("--fdcsb-num-bases", type=int, default=4,
+                        help="Number of 3x3 DWConv basis kernels in HF dynamic routing (default: 4)")
+    parser.add_argument("--fdcsb-cross-scale", dest="fdcsb_cross_scale", action="store_true", default=True,
+                        help="Enable Stage 2 4-level asymmetric LF/HF cross-scale fusion (default: enabled)")
+    parser.add_argument("--no-fdcsb-cross-scale", dest="fdcsb_cross_scale", action="store_false",
+                        help="Disable Stage 2 cross-scale fusion (ablation mode)")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
     if args.ca_adapter_dim < 0:
         parser.error("--ca-adapter-dim must be non-negative")
+    if args.fdcsb_text_latent <= 0 or args.fdcsb_num_bases <= 0:
+        parser.error("--fdcsb-text-latent and --fdcsb-num-bases must be positive")
     if args.mode == "test" and args.ckpt is None:
         parser.error("--ckpt is required in test mode")
     if args.mode == "train" and args.ckpt is not None:
@@ -68,6 +81,10 @@ def main():
         "--ca-adapter-dim", str(args.ca_adapter_dim),
         "--orth-value" if args.orth_value else "--no-orth-value",
         "--bg-token-scope", str(args.bg_token_scope),
+        "--fusion-type", str(args.fusion_type),
+        "--fdcsb-text-latent", str(args.fdcsb_text_latent),
+        "--fdcsb-num-bases", str(args.fdcsb_num_bases),
+        "--fdcsb-cross-scale" if args.fdcsb_cross_scale else "--no-fdcsb-cross-scale",
     ]
     if args.mode == "train":
         command += [
