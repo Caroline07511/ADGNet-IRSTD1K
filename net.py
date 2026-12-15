@@ -35,6 +35,7 @@ class Net(nn.Module):
             self.model_config['ca_adapter_dim'] = int(ca_adapter_dim)
             self.model_config['ca_orth_value'] = bool(ca_orth_value)
         if fusion_type == 'fdcsb':
+            self.model_config['fdcsb_version'] = 'v2'
             self.model_config['fdcsb_text_latent'] = int(fdcsb_text_latent)
             self.model_config['fdcsb_num_bases'] = int(fdcsb_num_bases)
             self.model_config['fdcsb_cross_scale'] = bool(fdcsb_cross_scale)

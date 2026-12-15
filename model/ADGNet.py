@@ -160,6 +160,7 @@ class ADGNet(nn.Module):
             self.dualFusion3 = None
             self.fd_csb = FD_CSB(
                 dims=tuple(dim[:4]),
+                bottleneck_dim=dim[4],
                 text_dim=512,
                 text_latent=fdcsb_text_latent,
                 num_bases=fdcsb_num_bases,
@@ -214,6 +215,7 @@ class ADGNet(nn.Module):
                 text_eot_enh,
                 ca_details["bg_hard"],
                 fg_eot,
+                f5=x4_0,
             )
         else:
             if self.hard_clutter_ca is not None and bg_sequence is not None and fg_eot is not None:

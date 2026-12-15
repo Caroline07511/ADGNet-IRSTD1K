@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "scheme_c_fdcsb"
+VARIANT = "scheme_c_fdcsb_v2"
 DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
@@ -108,6 +108,7 @@ def main():
         MKL_NUM_THREADS="2",
         TOKENIZERS_PARALLELISM="false",
         CUBLAS_WORKSPACE_CONFIG=":4096:8",
+        PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128",
         PYTHONHASHSEED=str(args.seed),
     )
     (run_dir / "command.json").write_text(json.dumps(command, indent=2) + "\n", encoding="utf-8")

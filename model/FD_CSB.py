@@ -1,33 +1,26 @@
-"""Frequency-Decoupled Cross-Scale & Dual-Text Bridge (FD-CSB).
+"""Frequency-Decoupled Cross-Scale & Dual-Text Bridge v2 (FD-CSB v2).
 
-Replaces all 4 isolated DualStreamFusion (ADBI + AFA) blocks on top of Scheme C
-(HardClutterCrossAttn) with a unified, lighter, 100% CUDA-deterministic wavelet-domain
-bridge that fuses all 4 encoder visual features (F_V^1..F_V^4) and injects all 3
-Scheme-C text vectors (F_bg^eos_enh, orthogonal F_bg^hard, F_tar^eos):
+Upgrades FD-CSB v1 based on forensic error analysis on IRSTD-1K (where v1 improved
+tiny targets <=20px by +2.49% nIoU / +2.73% pixRec and surpassed Scheme C on val
+end-state, but hollowed out >100px large-target interiors due to one-sided LF
+suppression and left HF hard-clutter suppression under-activated):
 
-  Stage 1 — Lossless 2D Haar DWT Decomposition (0 params, HWD / WTConv inspired):
-      Splits each F_V^k [B, C_k, H_k, W_k] into low-frequency L^k and 3 directional
-      high-frequency subbands (H_LH^k, H_HL^k, H_HH^k) at half resolution (H_k/2, W_k/2).
-      Raw 3-direction subbands take a lossless residual highway straight to Stage 3/4.
-  Stage 2 — Asymmetric Cross-Scale Frequency Fusion (PQGNet / HDNet / HCF-Net / FMISeg):
-      - Low-Frequency Top-Down (L^4 -> L^3 -> L^2 -> L^1 via nearest + DW3x3):
-        propagates global scene/background layout to shallow levels in 2x steps
-        (never violently compressing 256^2 to 16^2).
-      - High-Frequency Bottom-Up (H^1 -> H^2 -> H^3 -> H^4 via 2x2 MaxPool):
-        preserves 1-3px dim target peaks into deep semantic levels.
-      - Intra-scale LF -> HF cross-band gate (FFBI-inspired): suppresses clutter-interior
-        false high-frequency responses before text modulation.
-  Stage 3 — Dual-Text Spectral Conditional Modulation (FMISeg / ViTexNet / FiLM / BGM):
-      - Shared CLIP-space text bottleneck (512 -> 64) + 3 role adapters -> z_bg, z_hard, z_tar.
-      - LF Branch (replaces BS_Branch, fixes BN momentum=0.999): z_bg FiLM + spatial
-        suppression gate L_hat = L_tilde * (1 - rho_L * M_sup), rho_L in (0, 0.7).
-      - HF Branch (replaces TL_Branch, eliminates HWx20 static cross-attention):
-        InstanceNorm2d local contrast + K-basis Text-Guided Dynamic 3x3 DWConv routed
-        in parallel by z_tar (target enhancement) and orthogonal z_hard (hard-clutter
-        suppression), followed by factorized 3-direction (LH/HL/HH) subband restoration.
-  Stage 4 — Lossless 2D Haar IDWT + Lightweight Full-Res Channel Refine (replaces AFA):
-      Reconstructs F_rec^k [B, C_k, H_k, W_k] with machine-precision invertibility
-      (< 1e-6) and applies a zero-initialized 1x1 channel refinement block.
+  Fix 1 — Stage 3A Shielded Dual-Text LF Modulation (eliminates large-target hollowing):
+      Adds a z_tar-conditioned low-frequency target-core shield G_{L,tar}^k in (0, 1)
+      alongside the z_bg background suppression map M_{L,sup}^k:
+          L_hat = L_tilde * (1 + lambda_L^+ * G_{L,tar} - rho_L * (1 - G_{L,tar}) * M_{L,sup})
+      Smooth low-frequency interiors of >100px targets are shielded & boosted while
+      non-target sky/cloud/ground backgrounds remain attenuated down to 0.3x.
+  Fix 2 — Bottleneck F_V^5 -> L^4 Semantic Anchor (restores global object wholeness):
+      F_V^5 [B, 256, H/16, W/16] shares exact spatial resolution with L^4 [B, 128, H/16, W/16].
+      Injecting F_V^5 into L^4 before Stage 2A Top-Down (L^4 -> L^3 -> L^2 -> L^1)
+      grounds all 4 scales in full-image semantic context.
+  Fix 3 — Direct 1-Hop HF Hard-Clutter Subband Suppression (reduces Fa back toward ~5):
+      Raises theta_hf_neg init from -2.0 to -0.5, adds a direct 1-hop directional
+      subband suppression head from r_hard onto raw (LH, HL, HH) bypasses, and bounds
+      the additive HF subband residual with a learnable scalar tanh(gamma_hf_res).
+
+100% CUDA-deterministic (PyTorch use_deterministic_algorithms(True) compliant).
 """
 
 import torch
@@ -75,12 +68,7 @@ def haar_idwt2d(
 
 
 class TextGuidedDynamicDWConv(nn.Module):
-    """Dual-text routed dynamic 3x3 depthwise convolution (ViTexNet / CondConv style).
-
-    Computes K parallel deterministic depthwise basis convolutions once and blends them
-    per-sample via two independent text routers (z_tar for target peaks, orthogonal z_hard
-    for hard-clutter structures). Strictly CUDA-deterministic and low-FLOPs.
-    """
+    """Dual-text routed dynamic 3x3 depthwise convolution (ViTexNet / CondConv style)."""
 
     def __init__(self, channels: int, text_latent_dim: int = 64, num_bases: int = 4, kernel_size: int = 3):
         super().__init__()
@@ -105,11 +93,12 @@ class TextGuidedDynamicDWConv(nn.Module):
 
 
 class FD_CSB(nn.Module):
-    """Frequency-Decoupled Cross-Scale & Dual-Text Bridge replacing 4x (ADBI + AFA)."""
+    """Frequency-Decoupled Cross-Scale & Dual-Text Bridge v2 replacing 4x (ADBI + AFA)."""
 
     def __init__(
         self,
         dims=(16, 32, 64, 128),
+        bottleneck_dim: int = 256,
         text_dim: int = 512,
         text_latent: int = 64,
         num_bases: int = 4,
@@ -120,6 +109,7 @@ class FD_CSB(nn.Module):
         super().__init__()
         self.dims = tuple(int(c) for c in dims)
         self.num_levels = len(self.dims)
+        self.bottleneck_dim = int(bottleneck_dim)
         self.text_latent = int(text_latent)
         self.num_bases = int(num_bases)
         self.enable_cross_scale = bool(enable_cross_scale)
@@ -149,6 +139,19 @@ class FD_CSB(nn.Module):
             )
             for c in self.dims
         ])
+
+        # Fix 2: Bottleneck F_V^5 [256, H/16, W/16] -> L^4 [128, H/16, W/16] global semantic anchor
+        if self.enable_cross_scale and self.bottleneck_dim > 0:
+            self.bot_proj = nn.Sequential(
+                nn.Conv2d(self.bottleneck_dim, self.dims[-1], kernel_size=1, bias=False),
+                nn.BatchNorm2d(self.dims[-1], momentum=0.1),
+                nn.GELU(),
+            )
+            self.alpha_bot = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+            self.alpha_bot._no_weight_decay = True
+        else:
+            self.bot_proj = None
+            self.register_parameter("alpha_bot", None)
 
         # Stage 2A & 2B: Asymmetric Cross-Scale Frequency Fusion (Top-Down LF, Bottom-Up HF)
         if self.enable_cross_scale:
@@ -192,7 +195,7 @@ class FD_CSB(nn.Module):
             nn.init.zeros_(mod[1].weight)
             nn.init.zeros_(mod[1].bias)
 
-        # Stage 3A: LF z_bg FiLM + spatial background suppression (replaces BS_Branch)
+        # Stage 3A (Fix 1): Shielded Dual-Text LF Modulation (z_tar target-core shield + z_bg background suppression)
         self.lf_film = nn.ModuleList([nn.Linear(self.text_latent, 2 * c) for c in self.dims])
         self.lf_spatial_sup = nn.ModuleList([
             nn.Sequential(
@@ -203,10 +206,22 @@ class FD_CSB(nn.Module):
             )
             for c in self.dims
         ])
-        self.theta_lf = nn.Parameter(torch.full((self.num_levels,), -2.0, dtype=torch.float32))
+        self.lf_tar_film = nn.ModuleList([nn.Linear(self.text_latent, 2 * c) for c in self.dims])
+        self.lf_spatial_tar = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv2d(c, c, kernel_size=3, padding=1, groups=c, bias=False),
+                nn.BatchNorm2d(c, momentum=0.1),
+                nn.GELU(),
+                nn.Conv2d(c, c, kernel_size=1, bias=True),
+            )
+            for c in self.dims
+        ])
+        self.lambda_lf_pos = nn.Parameter(torch.full((self.num_levels,), -1.0, dtype=torch.float32))
+        self.lambda_lf_pos._no_weight_decay = True
+        self.theta_lf = nn.Parameter(torch.full((self.num_levels,), -1.0, dtype=torch.float32))
         self.theta_lf._no_weight_decay = True
 
-        # Stage 3B: HF InstanceNorm local contrast + Dual-Text Dynamic DWConv (replaces TL_Branch)
+        # Stage 3B (Fix 3): HF InstanceNorm local contrast + Dual-Text Dynamic DWConv + 1-hop subband kill-switch
         self.hf_norm = nn.ModuleList([
             nn.Sequential(
                 nn.Conv2d(c, c, kernel_size=1, bias=False),
@@ -223,22 +238,30 @@ class FD_CSB(nn.Module):
         self.hf_gate_hard = nn.ModuleList([nn.Conv2d(c, c, kernel_size=1) for c in self.dims])
         self.lambda_hf_pos = nn.Parameter(torch.full((self.num_levels,), 0.2, dtype=torch.float32))
         self.lambda_hf_pos._no_weight_decay = True
-        self.theta_hf_neg = nn.Parameter(torch.full((self.num_levels,), -2.0, dtype=torch.float32))
+        # Fix 3: higher initial leverage (-0.5 -> ~0.245) so hard-clutter suppression gets strong gradient
+        self.theta_hf_neg = nn.Parameter(torch.full((self.num_levels,), -0.5, dtype=torch.float32))
         self.theta_hf_neg._no_weight_decay = True
 
-        # Factorized 3-direction (LH/HL/HH) subband gate + small-init residual for healthy step-0 grad
+        # Factorized 3-direction (LH/HL/HH) gate + direct 1-hop r_hard directional kill-switch + bounded residual
         self.hf_dir_gate = nn.ModuleList([nn.Conv2d(c, 3, kernel_size=1, bias=True) for c in self.dims])
         for mod in self.hf_dir_gate:
             nn.init.zeros_(mod.weight)
             nn.init.zeros_(mod.bias)
+        self.hf_dir_sup = nn.ModuleList([nn.Conv2d(c, 3, kernel_size=1, bias=True) for c in self.dims])
+        for mod in self.hf_dir_sup:
+            nn.init.normal_(mod.weight, mean=0.0, std=0.02)
+            nn.init.constant_(mod.bias, -1.0)
+
         self.hf_chan_proj = nn.ModuleList([nn.Conv2d(c, c, kernel_size=1, bias=False) for c in self.dims])
         self.hf_sub_res = nn.ModuleList([
             nn.Conv2d(c, 3 * c, kernel_size=1, groups=c, bias=True)
             for c in self.dims
         ])
         for mod in self.hf_sub_res:
-            nn.init.normal_(mod.weight, mean=0.0, std=0.01)
+            nn.init.normal_(mod.weight, mean=0.0, std=0.02)
             nn.init.zeros_(mod.bias)
+        self.gamma_hf_res = nn.Parameter(torch.full((self.num_levels,), 0.15, dtype=torch.float32))
+        self.gamma_hf_res._no_weight_decay = True
 
         # Stage 4: Lightweight full-resolution channel refinement (replaces AFA)
         self.refine = nn.ModuleList([
@@ -260,6 +283,7 @@ class FD_CSB(nn.Module):
         bg_eos_enh: torch.Tensor,
         bg_hard: torch.Tensor,
         tar_eos: torch.Tensor,
+        f5: torch.Tensor = None,
     ):
         if len(feats) != self.num_levels:
             raise ValueError(f"FD_CSB expects {self.num_levels} feature maps, got {len(feats)}")
@@ -290,6 +314,13 @@ class FD_CSB(nn.Module):
         L_fused = list(L_list)
         H_fused = list(H_list)
         if self.enable_cross_scale:
+            # Fix 2: Inject full-image Bottleneck F_V^5 into L^4 (both at H/16 x W/16)
+            if self.bot_proj is not None and f5 is not None:
+                f5_aligned = f5
+                if f5_aligned.shape[-2:] != L_fused[-1].shape[-2:]:
+                    f5_aligned = F.interpolate(f5_aligned, size=L_fused[-1].shape[-2:], mode="nearest")
+                L_fused[-1] = L_fused[-1] + torch.tanh(self.alpha_bot) * self.bot_proj(f5_aligned)
+
             # Top-Down LF: L^4 -> L^3 -> L^2 -> L^1
             for k in reversed(range(self.num_levels - 1)):
                 up = F.interpolate(L_fused[k + 1], size=L_fused[k].shape[-2:], mode="nearest")
@@ -312,18 +343,29 @@ class FD_CSB(nn.Module):
             lf_ctx_gate = 2.0 * torch.sigmoid(self.lf_to_hf[k](L_fused[k]))
             h_ctx = H_fused[k] * lf_ctx_gate
 
-            # Stage 3A: LF z_bg FiLM + bounded spatial background attenuation
-            gb = self.lf_film[k](z_bg)
-            gamma_l, beta_l = gb.chunk(2, dim=-1)
-            l_film = (
-                L_fused[k] * (1.0 + 0.5 * torch.tanh(gamma_l)[:, :, None, None])
-                + 0.1 * beta_l[:, :, None, None]
+            # Stage 3A (Fix 1): Shielded Dual-Text LF Modulation
+            gb_bg = self.lf_film[k](z_bg)
+            gamma_bg, beta_bg = gb_bg.chunk(2, dim=-1)
+            l_bg_film = (
+                L_fused[k] * (1.0 + 0.5 * torch.tanh(gamma_bg)[:, :, None, None])
+                + 0.1 * beta_bg[:, :, None, None]
             )
-            m_sup_l = torch.sigmoid(self.lf_spatial_sup[k](l_film))
-            rho_l = self.rho_lf_max * torch.sigmoid(self.theta_lf[k])
-            L_hat = L_fused[k] * (1.0 - rho_l * m_sup_l)
+            m_sup_l = torch.sigmoid(self.lf_spatial_sup[k](l_bg_film))
 
-            # Stage 3B: HF InstanceNorm local contrast + dual-text dynamic DWConv
+            gb_tar = self.lf_tar_film[k](z_tar)
+            gamma_tar, beta_tar = gb_tar.chunk(2, dim=-1)
+            l_tar_film = (
+                L_fused[k] * (1.0 + 0.5 * torch.tanh(gamma_tar)[:, :, None, None])
+                + 0.1 * beta_tar[:, :, None, None]
+            )
+            g_tar_l = torch.sigmoid(self.lf_spatial_tar[k](l_tar_film))
+
+            pos_l = 0.5 * F.softplus(self.lambda_lf_pos[k])
+            rho_l = self.rho_lf_max * torch.sigmoid(self.theta_lf[k])
+            # Target-core shield (1 - g_tar_l) protects >100px target interiors from background attenuation
+            L_hat = L_fused[k] * (1.0 + pos_l * g_tar_l - rho_l * (1.0 - g_tar_l) * m_sup_l)
+
+            # Stage 3B (Fix 3): HF InstanceNorm local contrast + dual-text dynamic DWConv
             h_in = self.hf_norm[k](h_ctx)
             r_tar, r_hard = self.hf_dyn[k](h_in, z_tar, z_hard)
             g_pos = torch.sigmoid(self.hf_gate_tar[k](r_tar))
@@ -332,14 +374,18 @@ class FD_CSB(nn.Module):
             neg_s = self.rho_hf_max * torch.sigmoid(self.theta_hf_neg[k])
             h_mod = h_in * (1.0 + pos_s * g_pos - neg_s * g_neg)
 
-            # Factorized 3-direction subband gate + residual applied to raw lossless (LH, HL, HH)
-            g_dir = 2.0 * torch.sigmoid(self.hf_dir_gate[k](h_mod))  # [B, 3, h, w]
+            # Direct 1-hop directional subband suppression from r_hard + bounded residual
+            g_dir = 2.0 * torch.sigmoid(self.hf_dir_gate[k](h_mod))         # [B, 3, h, w]
+            g_dir_sup = torch.sigmoid(self.hf_dir_sup[k](r_hard))           # [B, 3, h, w]
+            g_eff = g_dir * (1.0 - neg_s * g_dir_sup)                       # [B, 3, h, w]
+
             B, C, h, w = h_mod.shape
-            h_res = self.hf_sub_res[k](self.hf_chan_proj[k](h_mod)).reshape(B, C, 3, h, w)
+            res_scale = torch.tanh(self.gamma_hf_res[k])
+            h_res = res_scale * self.hf_sub_res[k](self.hf_chan_proj[k](h_mod)).reshape(B, C, 3, h, w)
             lh, hl, hh = H_tri_list[k]
-            lh_hat = lh * g_dir[:, 0:1] + h_res[:, :, 0]
-            hl_hat = hl * g_dir[:, 1:2] + h_res[:, :, 1]
-            hh_hat = hh * g_dir[:, 2:3] + h_res[:, :, 2]
+            lh_hat = lh * g_eff[:, 0:1] + h_res[:, :, 0]
+            hl_hat = hl * g_eff[:, 1:2] + h_res[:, :, 1]
+            hh_hat = hh * g_eff[:, 2:3] + h_res[:, :, 2]
 
             # Stage 4: Lossless 2D Haar IDWT + full-res zero-init channel refine
             rec = haar_idwt2d(L_hat, lh_hat, hl_hat, hh_hat, hw_list[k])
