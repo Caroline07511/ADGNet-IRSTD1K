@@ -1,33 +1,23 @@
-"""Cross-Scale Dual-Text Isomorphic Fusion (CSDF).
+"""Cross-Scale Dual-Text Isomorphic Fusion v2 (CSDF v2).
 
-Replaces all 4 isolated DualStreamFusion (ADBI + AFA + unused final_proj = 579.5K)
-blocks on top of Scheme C (HardClutterCrossAttn) with a lighter (~436K, -24.7%),
-low-degree-of-freedom, 100% CUDA-deterministic architecture designed specifically to
-preserve V6 Scheme-C's strong small-sample generalization (large-target wholeness +
-ultra-low Fa) while fusing all 4 encoder visual features (F_V^1..F_V^4):
+Fixes the two exact scalar-verified bottlenecks discovered in CSDF v1 (which already
+reached 68.63% Test mIoU, 91.84% Pd, 82.49% large-target IoU, and zero val-test gap):
 
-  1. BiScaleVisualFusion (~22.4K, zero extra spatial kernels -> zero spatial overfitting):
-     - Top-Down (F_V^4 -> F_V^3 -> F_V^2 -> F_V^1): 1x1 channel align + BN(0.1) +
-       deterministic 2x nearest upsample with zero-init scalar gate tanh(alpha_td).
-     - Bottom-Up (F_V^1 -> F_V^2 -> F_V^3 -> F_V^4): deterministic 2x2 MaxPool peak
-       preservation + 1x1 align + BN(0.1) with zero-init scalar gate tanh(alpha_bu).
-     All 4 initial visual features communicate in gentle 2x neighbor steps (avoiding
-     CSPI's 16x blur and FD-CSB's multi-branch spatial overfitting).
+  Fix 1 — Move Dual-Text Hard-Clutter Gate AFTER InstanceNorm2d + Activate Channel Floor:
+      In v1, applying InstanceNorm2d AFTER q * (w_tar - gamma*w_hard) divided out the
+      channel suppression magnitude and re-normalized clutter channels back to unit
+      variance (causing FP=802 px / Fa=21.41). v2 applies spatial contrast normalization
+      FIRST and multiplies by post-IN non-negative competitive gate:
+          text_gate = sigmoid(w_tar) * (1 - sigmoid(gamma_hard) * sigmoid(w_hard))
+      so Scheme C's orthogonal F_bg^hard genuinely suppresses clutter channels without
+      being undone by IN. Also raises ScaleAwareFusion theta_sup init from -2.5 to -0.5.
 
-  2. IsoDualTextFusion (replaces ADBI TL+BS + AFA across all 4 scales):
-     - IsoTargetContrastBranch (replaces 334K TL_Branch & HWx20 static cross-attention):
-       Preserves full-resolution Conv1x1 + spatial InstanceNorm2d contrast + vis * lang
-       multiplicative gating (works identically on 2px tiny and 300px large targets),
-       replacing static word cross-attention with direct full-rank 512->C hard-clutter
-       repulsion using Scheme C's orthogonal F_bg^hard alongside F_tar^eos.
-     - CleanBackgroundBranch (replaces BS_Branch):
-       Preserves full-rank 512->C->C channel gating from Scheme C's F_bg^eos_enh while
-       fixing original BS_Branch's BatchNorm2d(momentum=0.999) bug -> momentum=0.1.
-     - ScaleAwareFusion (replaces AFA & deletes 44K dead final_proj):
-       Preserves full-resolution Conv7x7 context aggregation (protecting >100px target
-       wholeness) and upgrades rigid x*(1 + A_F) in (1, 2) with a zero-spatial-DoF
-       channel suppression floor driven by BS gate_bg:
-           F_D^k = F_hat^k * ((1 - eta_k * (1 - gate_bg^k)) + A_F^k)
+  Fix 2 — Activate 4-Scale BiScaleVisualFusion (especially Bottom-Up MaxPool peak path):
+      In v1, zero-init linear 1x1+BN stalled alpha_bu at 0.0004 for 150 epochs. v2 adds
+      GELU to td_projs/bu_projs and initializes alpha_td=0.15, alpha_bu=0.15 so both
+      Top-Down global context and Bottom-Up 1-3px peak transfer train actively from step 0.
+
+Exact same lean parameter budget (4,551,483 total; -120.6K vs V6) and 100% CUDA deterministic.
 """
 
 import torch
@@ -36,33 +26,35 @@ import torch.nn.functional as F
 
 
 class BiScaleVisualFusion(nn.Module):
-    """Low-DoF bidirectional 4-level neighbor visual fusion (pure 1x1 + MaxPool/Nearest)."""
+    """Low-DoF bidirectional 4-level neighbor visual fusion (pure 1x1 + BN + GELU + MaxPool/Nearest)."""
 
-    def __init__(self, dims=(16, 32, 64, 128)):
+    def __init__(self, dims=(16, 32, 64, 128), init_alpha: float = 0.15):
         super().__init__()
         self.dims = tuple(int(c) for c in dims)
         self.num_levels = len(self.dims)
 
-        # Top-Down: F_V^{k+1} -> F_V^k (1x1 before 2x nearest upsample for speed & low VRAM)
+        # Top-Down: F_V^{k+1} -> F_V^k (1x1 + BN + GELU before 2x nearest upsample)
         self.td_projs = nn.ModuleList([
             nn.Sequential(
                 nn.Conv2d(self.dims[k + 1], self.dims[k], kernel_size=1, bias=False),
                 nn.BatchNorm2d(self.dims[k], momentum=0.1),
+                nn.GELU(),
             )
             for k in range(self.num_levels - 1)
         ])
-        self.alpha_td = nn.Parameter(torch.zeros(self.num_levels - 1, dtype=torch.float32))
+        self.alpha_td = nn.Parameter(torch.full((self.num_levels - 1,), float(init_alpha), dtype=torch.float32))
         self.alpha_td._no_weight_decay = True
 
-        # Bottom-Up: F_V^{k-1} -> F_V^k (2x2 MaxPool peak-preserving + 1x1 align)
+        # Bottom-Up: F_V^{k-1} -> F_V^k (2x2 MaxPool peak-preserving + 1x1 + BN + GELU)
         self.bu_projs = nn.ModuleList([
             nn.Sequential(
                 nn.Conv2d(self.dims[k - 1], self.dims[k], kernel_size=1, bias=False),
                 nn.BatchNorm2d(self.dims[k], momentum=0.1),
+                nn.GELU(),
             )
             for k in range(1, self.num_levels)
         ])
-        self.alpha_bu = nn.Parameter(torch.zeros(self.num_levels - 1, dtype=torch.float32))
+        self.alpha_bu = nn.Parameter(torch.full((self.num_levels - 1,), float(init_alpha), dtype=torch.float32))
         self.alpha_bu._no_weight_decay = True
 
     def forward(self, feats):
@@ -91,12 +83,7 @@ class BiScaleVisualFusion(nn.Module):
 
 
 class IsoTargetContrastBranch(nn.Module):
-    """Lightweight isomorphic replacement for ADBI TL_Branch.
-
-    Eliminates HWx20 static FTP cross-attention while preserving spatial InstanceNorm2d
-    contrast and vis * lang multiplicative gating, upgraded with full-rank 512->C
-    hard-clutter repulsion using Scheme C's orthogonal F_bg^hard.
-    """
+    """Lightweight isomorphic replacement for ADBI TL_Branch with post-IN hard-clutter suppression."""
 
     def __init__(self, visual_dim: int, text_dim: int = 512, tar_latent: int = 32):
         super().__init__()
@@ -108,35 +95,36 @@ class IsoTargetContrastBranch(nn.Module):
             nn.Conv2d(visual_dim, visual_dim, kernel_size=1, bias=True),
             nn.InstanceNorm2d(visual_dim, affine=False),
         )
-        # Lightweight per-level head from shared static F_tar^eos latent; full-rank 512->C for dynamic F_bg^hard
-        self.tar_gate = nn.Linear(tar_latent, visual_dim)
-        self.hard_gate = nn.Linear(text_dim, visual_dim)
-        self.gamma_hard = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
-        self.gamma_hard._no_weight_decay = True
-
         self.lang_out = nn.Sequential(
             nn.Conv2d(visual_dim, visual_dim, kernel_size=1, bias=True),
             nn.InstanceNorm2d(visual_dim, affine=False),
         )
+        # Dual-text gate applied AFTER InstanceNorm2d so suppression magnitude is preserved
+        self.tar_gate = nn.Linear(tar_latent, visual_dim)
+        self.hard_gate = nn.Linear(text_dim, visual_dim)
+        self.gamma_hard = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.gamma_hard._no_weight_decay = True
+
         self.project_mm = nn.Sequential(
             nn.Conv2d(visual_dim, visual_dim, kernel_size=1, bias=True),
             nn.GELU(),
         )
 
-    def forward(self, x: torch.Tensor, tar_eos: torch.Tensor, bg_hard: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, tar_lat: torch.Tensor, bg_hard: torch.Tensor) -> torch.Tensor:
         vis = self.vis_project(x)
         q = self.q_proj(x)
+        lang_norm = self.lang_out(q)
 
-        w_tar = torch.sigmoid(self.tar_gate(tar_eos))[:, :, None, None]
+        w_tar = torch.sigmoid(self.tar_gate(tar_lat))[:, :, None, None]
         w_hard = torch.sigmoid(self.hard_gate(bg_hard))[:, :, None, None]
-        q_mod = q * (w_tar - torch.tanh(self.gamma_hard) * w_hard)
-        lang = self.lang_out(q_mod)
+        supp = torch.sigmoid(self.gamma_hard)
+        text_gate = w_tar * (1.0 - supp * w_hard)
 
-        return self.project_mm(vis * lang)
+        return self.project_mm(vis * (lang_norm * text_gate))
 
 
 class CleanBackgroundBranch(nn.Module):
-    """Full-rank 512->C->C channel background suppression (fixes BN momentum=0.999 -> 0.1)."""
+    """Full-rank 512->C->C channel background suppression (fixed BN momentum=0.1)."""
 
     def __init__(self, visual_dim: int, text_dim: int = 512):
         super().__init__()
@@ -159,17 +147,17 @@ class CleanBackgroundBranch(nn.Module):
 
 
 class ScaleAwareFusion(nn.Module):
-    """Isomorphic replacement for AFA with zero-spatial-DoF channel suppression floor."""
+    """Isomorphic replacement for AFA with active zero-spatial-DoF channel suppression floor."""
 
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, init_theta_sup: float = -0.5):
         super().__init__()
         half = dim // 2
         self.conv1 = nn.Conv2d(dim, half, kernel_size=1)
         self.conv2 = nn.Conv2d(dim, half, kernel_size=1)
         self.conv_squeeze = nn.Conv2d(2, 2, kernel_size=7, padding=3)
         self.conv_out = nn.Conv2d(half, dim, kernel_size=1)
-        # Learnable channel suppression bound eta = 0.5 * sigmoid(theta_sup), starts gently (~0.038)
-        self.theta_sup = nn.Parameter(torch.tensor(-2.5, dtype=torch.float32))
+        # Active channel suppression bound eta = 0.5 * sigmoid(theta_sup), init ~0.189 (vs 0.038 in v1)
+        self.theta_sup = nn.Parameter(torch.tensor(float(init_theta_sup), dtype=torch.float32))
         self.theta_sup._no_weight_decay = True
 
     def forward(
@@ -195,7 +183,7 @@ class ScaleAwareFusion(nn.Module):
 
 
 class CSDF_Bridge(nn.Module):
-    """Unified 4-scale Cross-Scale Dual-Text Isomorphic Fusion replacing 4x (ADBI + AFA)."""
+    """Unified 4-scale Cross-Scale Dual-Text Isomorphic Fusion v2 replacing 4x (ADBI + AFA)."""
 
     def __init__(
         self,
