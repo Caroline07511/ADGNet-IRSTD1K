@@ -95,8 +95,11 @@ class Trainer(object):
             hard_clutter_ca=opt.hard_clutter_ca,
             ca_adapter_dim=opt.ca_adapter_dim,
             ca_orth_value=opt.orth_value,
+            fusion_type=opt.fusion_type,
+            csdf_cross_scale=opt.csdf_cross_scale,
         ).to(device)
-        print(f'Model configuration: {self.model.model_config}', flush=True)
+        n_params = sum(param.numel() for param in self.model.parameters())
+        print(f'Model configuration: {self.model.model_config} | Params: {n_params:,}', flush=True)
         self.text_encoder = TextEncoder().to(device)
 
         # Resolve CLIP special/template token IDs once for deterministic DBP word masking
@@ -416,6 +419,14 @@ if __name__ == '__main__':
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default="clutter",
                         help="which DBP word tokens participate in cross-attention (default: clutter)")
 
+    # CSDF lightweight isomorphic replacement options (replaces 4-level ADBI + AFA)
+    parser.add_argument("--fusion-type", choices=("adbi_afa", "csdf"), default="csdf",
+                        help="skip-connection fusion module (default: csdf replacing 4x ADBI+AFA)")
+    parser.add_argument("--csdf-cross-scale", dest="csdf_cross_scale", action="store_true", default=True,
+                        help="enable low-DoF 4-level BiScale visual fusion before dual-text modulation (default: enabled)")
+    parser.add_argument("--no-csdf-cross-scale", dest="csdf_cross_scale", action="store_false",
+                        help="disable 4-level BiScale visual fusion (ablation mode)")
+
     parser.add_argument("--grad-clip", type=float, default=0.0, help="max gradient norm clipping (0 disables)")
 
     parser.add_argument("--epochs", type=int, default=350, help="number of training epochs")
@@ -438,6 +449,8 @@ if __name__ == '__main__':
 
     if args.ca_adapter_dim < 0:
         parser.error('--ca-adapter-dim must be non-negative')
+    if args.fusion_type == 'csdf' and not args.hard_clutter_ca:
+        parser.error('--fusion-type csdf requires --hard-clutter-ca')
 
     args.testset = args.testset.split('/')
 

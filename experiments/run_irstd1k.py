@@ -1,4 +1,5 @@
-"""Run ADGNet + Scheme C (3D Hard-Clutter Cross-Attention) with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
+"""Run ADGNet + Scheme C + CSDF (Cross-Scale Dual-Text Isomorphic Fusion)
+with the fixed IRSTD-1K 720/80/201 Phase-1 protocol."""
 import argparse
 import json
 import os
@@ -7,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "scheme_c_hard_clutter_ca"
+VARIANT = "scheme_c_csdf"
 DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 
@@ -17,7 +18,7 @@ def main():
     parser.add_argument("--prepared", type=Path, required=True)
     parser.add_argument("--clip", type=Path, required=True, help="Existing clip-vit-base-patch16 directory")
     parser.add_argument("--run-dir", type=Path, required=True, help="New output directory")
-    parser.add_argument("--gpu", default="0", help="CUDA device index or GPU UUID")
+    parser.add_argument("--gpu", default="1", help="CUDA device index or GPU UUID")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducible training")
     parser.add_argument("--epochs", type=int, default=350, help="Training epochs (default: 350)")
     parser.add_argument("--test-freq", type=int, default=5, help="Validation frequency in epochs (default: 5)")
@@ -32,6 +33,12 @@ def main():
                         help="Use raw F_bg^word directly as V")
     parser.add_argument("--bg-token-scope", choices=("clutter", "content", "valid"), default=DEFAULT_BG_TOKEN_SCOPE,
                         help=f"DBP word token scope for hard-clutter cross-attention (default: {DEFAULT_BG_TOKEN_SCOPE})")
+    parser.add_argument("--fusion-type", choices=("adbi_afa", "csdf"), default="csdf",
+                        help="Skip-connection fusion module (default: csdf replacing 4x ADBI+AFA)")
+    parser.add_argument("--csdf-cross-scale", dest="csdf_cross_scale", action="store_true", default=True,
+                        help="Enable 4-level low-DoF BiScale visual fusion (default: enabled)")
+    parser.add_argument("--no-csdf-cross-scale", dest="csdf_cross_scale", action="store_false",
+                        help="Disable 4-level BiScale visual fusion (ablation mode)")
     parser.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate; required in test mode")
     args = parser.parse_args()
 
@@ -68,6 +75,8 @@ def main():
         "--ca-adapter-dim", str(args.ca_adapter_dim),
         "--orth-value" if args.orth_value else "--no-orth-value",
         "--bg-token-scope", str(args.bg_token_scope),
+        "--fusion-type", str(args.fusion_type),
+        "--csdf-cross-scale" if args.csdf_cross_scale else "--no-csdf-cross-scale",
     ]
     if args.mode == "train":
         command += [
