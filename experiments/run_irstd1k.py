@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANT = "scheme_c_csdf_v4"
+VARIANT = "scheme_c_csdf_v5"
 DEFAULT_BG_TOKEN_SCOPE = "clutter"
 
 

@@ -17,7 +17,7 @@ class Net(nn.Module):
 
         self.cal_loss = SoftIoULoss()
         self.cal_align_loss = WordPixelAlignLoss()
-        self.align_loss_weight = 0.10 if fusion_type == 'csdf' else 0.0
+        self.align_loss_weight = 0.06 if fusion_type == 'csdf' else 0.0
         self.model = ADGNet(
             hard_clutter_ca=hard_clutter_ca,
             ca_adapter_dim=ca_adapter_dim,
@@ -33,7 +33,7 @@ class Net(nn.Module):
             self.model_config['ca_adapter_dim'] = int(ca_adapter_dim)
             self.model_config['ca_orth_value'] = bool(ca_orth_value)
         if fusion_type == 'csdf':
-            self.model_config['csdf_version'] = 'v4'
+            self.model_config['csdf_version'] = 'v5'
             self.model_config['csdf_cross_scale'] = bool(csdf_cross_scale)
             self.model_config['csdf_align_weight'] = float(self.align_loss_weight)
 
@@ -105,12 +105,15 @@ class Net(nn.Module):
 
     def loss(self, pred, gt_mask, epoch=None):
         align_logits = None
-        if isinstance(pred, tuple) and len(pred) == 2 and isinstance(pred[1], (list, tuple)):
+        k_neg_img = None
+        if isinstance(pred, tuple) and len(pred) == 3 and isinstance(pred[1], (list, tuple)):
+            pred, align_logits, k_neg_img = pred
+        elif isinstance(pred, tuple) and len(pred) == 2 and isinstance(pred[1], (list, tuple)):
             pred, align_logits = pred
         if epoch is not None:
             loss = self.cal_loss(pred, gt_mask, epoch)
         else:
             loss = self.cal_loss(pred, gt_mask)
         if align_logits is not None and self.align_loss_weight > 0.0:
-            loss = loss + self.align_loss_weight * self.cal_align_loss(align_logits, gt_mask)
+            loss = loss + self.align_loss_weight * self.cal_align_loss(align_logits, gt_mask, k_neg_img=k_neg_img)
         return loss
