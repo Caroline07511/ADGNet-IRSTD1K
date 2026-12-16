@@ -31,7 +31,7 @@ class Net(nn.Module):
             self.model_config['ca_adapter_dim'] = int(ca_adapter_dim)
             self.model_config['ca_orth_value'] = bool(ca_orth_value)
         if fusion_type == 'csdf':
-            self.model_config['csdf_version'] = 'v2'
+            self.model_config['csdf_version'] = 'v3'
             self.model_config['csdf_cross_scale'] = bool(csdf_cross_scale)
 
     def forward(

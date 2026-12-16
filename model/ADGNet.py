@@ -200,14 +200,17 @@ class ADGNet(nn.Module):
             if bg_sequence is None or fg_eot is None:
                 raise ValueError("CSDF requires bg_sequence and fg_eot from frozen CLIP.")
             mask = bg_token_mask if bg_token_mask is not None else l_mask_bg
-            text_eot_enh, ca_details = self.hard_clutter_ca(
-                fg_eot, bg_sequence, mask, text_eot, return_details=True,
+            text_eot_enh = self.hard_clutter_ca(
+                fg_eot, bg_sequence, mask, text_eot,
             )
             x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = self.csdf(
                 [x0_0, x1_0, x2_0, x3_0],
-                text_eot_enh,
-                ca_details["bg_hard"],
+                text_sequence,
+                l_mask_fg,
                 fg_eot,
+                bg_sequence,
+                mask,
+                text_eot_enh,
             )
         else:
             if self.hard_clutter_ca is not None and bg_sequence is not None and fg_eot is not None:
