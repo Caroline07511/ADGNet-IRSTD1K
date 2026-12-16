@@ -196,6 +196,7 @@ class ADGNet(nn.Module):
         x3_0 = self.conv3_0(self.pool(x2_0))
         x4_0 = self.conv4_0(self.pool(x3_0))
 
+        align_logits = None
         if self.fusion_type == 'csdf':
             if bg_sequence is None or fg_eot is None:
                 raise ValueError("CSDF requires bg_sequence and fg_eot from frozen CLIP.")
@@ -203,15 +204,29 @@ class ADGNet(nn.Module):
             text_eot_enh = self.hard_clutter_ca(
                 fg_eot, bg_sequence, mask, text_eot,
             )
-            x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = self.csdf(
-                [x0_0, x1_0, x2_0, x3_0],
-                text_sequence,
-                l_mask_fg,
-                fg_eot,
-                bg_sequence,
-                mask,
-                text_eot_enh,
-            )
+            if self.training:
+                skips, align_logits = self.csdf(
+                    [x0_0, x1_0, x2_0, x3_0],
+                    text_sequence,
+                    l_mask_fg,
+                    fg_eot,
+                    bg_sequence,
+                    mask,
+                    text_eot_enh,
+                    return_align_logits=True,
+                )
+                x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = skips
+            else:
+                x0_0_skip, x1_0_skip, x2_0_skip, x3_0_skip = self.csdf(
+                    [x0_0, x1_0, x2_0, x3_0],
+                    text_sequence,
+                    l_mask_fg,
+                    fg_eot,
+                    bg_sequence,
+                    mask,
+                    text_eot_enh,
+                    return_align_logits=False,
+                )
         else:
             if self.hard_clutter_ca is not None and bg_sequence is not None and fg_eot is not None:
                 mask = bg_token_mask if bg_token_mask is not None else l_mask_bg
@@ -238,4 +253,6 @@ class ADGNet(nn.Module):
         xf = self.conv0_1(xu3 + xu2 + xu1 + xu0 + x0_1)
 
         output = self.final(xf).sigmoid()
+        if align_logits is not None:
+            return output, align_logits
         return output
